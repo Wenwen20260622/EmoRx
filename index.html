@@ -44,6 +44,9 @@ body { font-family: 'Segoe UI', 'PingFang TC', 'Microsoft JhengHei', system-ui, 
 #teacher-submit { width: 100%; padding: 11px; font-size: 16px; border-radius: 8px; border: none; background: #fbbf24; color: #1e293b; cursor: pointer; font-weight: 500; transition: background 0.15s; font-family: inherit; }
 #teacher-submit:hover:not(:disabled) { background: #fcd34d; }
 #teacher-submit:disabled { opacity: 0.35; cursor: default; }
+.name-hint { font-size: 12.5px; color: #fcd34d; background: #451a03; border: 0.5px solid #78350f; border-radius: 8px; padding: 8px 10px; margin: -4px 0 14px; line-height: 1.6; text-align: left; }
+#switch-mode-btn { font-size: 14px; padding: 5px 12px; border-radius: 6px; border: 0.5px solid #334155; background: #0f172a; color: #cbd5e1; cursor: pointer; white-space: nowrap; font-family: inherit; }
+#switch-mode-btn:hover { background: #293548; color: #fef3c7; }
 
 /* 自評 modal */
 #self-eval-modal { position: fixed; top:0; left:0; right:0; bottom:0; background: rgba(6,10,20,0.92); backdrop-filter: blur(8px); display: none; justify-content: center; align-items: center; z-index: 250; }
@@ -422,10 +425,11 @@ select { font-size: 14px; padding: 5px 10px; border-radius: 6px; border: 0.5px s
 
 <div id="name-modal">
   <div class="modal-box">
-    <h2>歡迎進入藥師溝通訓練</h2>
+    <h2>歡迎進入 EmoRx 藥師訓練</h2>
     <div class="modal-sub">病人將以「○○ 藥師」稱呼您</div>
     <input type="text" id="name-input" placeholder="請輸入您的姓名" maxlength="10" autocomplete="off">
-    <button id="name-submit" disabled>開始演練</button>
+    <div class="name-hint">請每次都輸入相同的姓名（例如固定用全名），系統才能累積你的練習紀錄，並登上 EmoRx 名人榜。</div>
+    <button id="name-submit" disabled>下一步</button>
     <div class="name-error" id="name-error"></div>
     <div class="name-status" id="name-status">正在背景載入案例庫與人格庫...</div>
     <div class="teacher-login-link" id="teacher-login-link">教師登入</div>
@@ -506,7 +510,7 @@ select { font-size: 14px; padding: 5px 10px; border-radius: 6px; border: 0.5px s
               <span class="gc-radar-legend-item"><span class="gc-radar-legend-dot gc-radar-legend-self"></span>自評</span>
             </div>
             <div class="gc-radar-wrap">
-              <svg class="gc-radar-svg" viewBox="0 0 280 260" aria-label="四維雷達圖">
+              <svg class="gc-radar-svg" viewBox="-20 0 320 260" aria-label="四維雷達圖">
                 <!-- 格線（25/50/75/100 四圈） -->
                 <polygon class="gc-radar-grid" points="140,105 165,130 140,155 115,130"/>
                 <polygon class="gc-radar-grid" points="140,80 190,130 140,180 90,130"/>
@@ -573,6 +577,10 @@ select { font-size: 14px; padding: 5px 10px; border-radius: 6px; border: 0.5px s
       <div class="spinner"></div>
       <div id="loading-text">準備中...</div>
       <div id="loading-sub">請稍候</div>
+      <div id="loading-actions" style="display:none;gap:10px;margin-top:18px">
+        <button class="growth-btn primary" id="loading-retry">再試一次</button>
+        <button class="growth-btn" id="loading-menu">回到模式選單</button>
+      </div>
     </div>
 
     <div class="case-select-wrap">
@@ -580,6 +588,7 @@ select { font-size: 14px; padding: 5px 10px; border-radius: 6px; border: 0.5px s
       <select id="case-select"></select>
       <button id="random-btn" title="隨機切換病人類型">🎲 隨機</button>
       <button id="reset-btn">⟳ 重置</button>
+      <button id="switch-mode-btn" title="回到模式選單">☰ 切換模式</button>
       <span id="pharmacist-tag">藥師：未登入</span>
     </div>
 
@@ -697,6 +706,43 @@ let selfScores = null;
 let casesReady = false;
 let nameSubmitted = false;
 
+// 場次序號：每開始或離開一場就 +1。AI 回覆回來時序號對不上，代表那一場已經結束，直接丟棄，
+// 避免上一位病人的話、分數或語音跑到下一場。
+let sessionSeq = 0;
+let loadingCaseArgs = null;        // 開場失敗時「再試一次」用
+let ignoreSpeechResults = false;   // 送出後不再接收語音辨識的殘留文字
+
+// 注音、倉頡選字時按 Enter 是在選字，不是要送出
+function isImeEnter(e) { return e.isComposing || e.keyCode === 229; }
+
+// 把後端／Google 的錯誤訊息轉成學員看得懂的話
+function friendlyError(msg) {
+  const m = String(msg || '');
+  if (/quota|\b429\b|RESOURCE_EXHAUSTED|rate.?limit/i.test(m)) return '目前使用人數較多，或今天的免費額度用完了，請過一分鐘再試';
+  if (/Failed to fetch|NetworkError|HTTP|not valid JSON/i.test(m)) return '連線不穩，請檢查網路後再試';
+  return 'AI 服務暫時沒有回應，請再試一次';
+}
+
+// 拆開病人對白和程式用的 JSON（可處理 ```json 包裝，以及 evidence 裡有大括號的情況）
+function splitPatientReply(raw) {
+  const text = String(raw || '').replace(/```(?:json)?/gi, '');
+  const key = text.search(/"(?:primary_need|emotion_delta)"/);
+  const start = key < 0 ? -1 : text.lastIndexOf('{', key);
+  if (start < 0) return { speech: text.trim(), json: '' };
+  let depth = 0, inStr = false, end = -1;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) { end = i; break; }
+  }
+  return {
+    speech: (text.slice(0, start) + (end > 0 ? text.slice(end + 1) : '')).trim(),
+    json: end > 0 ? text.slice(start, end + 1) : text.slice(start)
+  };
+}
+
 const LEVELS = [
   null,
   { label:"Level 1 理性合作", color:"#34d399", width:20 },
@@ -734,7 +780,7 @@ teacherInput.addEventListener('input', () => {
 });
 
 teacherInput.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !teacherSubmit.disabled) {
+  if (e.key === 'Enter' && !isImeEnter(e) && !teacherSubmit.disabled) {
     e.preventDefault();
     teacherSubmit.click();
   }
@@ -781,7 +827,7 @@ nameInput.addEventListener('input', () => {
 });
 
 nameInput.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !nameSubmit.disabled) {
+  if (e.key === 'Enter' && !isImeEnter(e) && !nameSubmit.disabled) {
     e.preventDefault();
     nameSubmit.click();
   }
@@ -797,63 +843,63 @@ nameSubmit.addEventListener('click', () => {
   nameSubmitted = true;
   document.getElementById('pharmacist-tag').textContent = '藥師：' + pharmacistName;
 
-  if (casesReady) {
-    document.getElementById('name-modal').style.display = 'none';
-    loadCase(pickRandomCaseId());
-  } else {
-    nameStatus.textContent = '資料庫尚未載入完成，請稍候...';
-    nameSubmit.disabled = true;
-  }
+  // 改為先進入模式選單（高張情緒演練 / 發藥流程學習）
+  document.getElementById('name-modal').style.display = 'none';
+  showModeMenu();
 });
 
 // ── 初始化 ──
+let caseLoadError = '';     // 案例庫載入失敗的原因（空字串＝沒有失敗）
+let caseLoading = false;
+
+function loadCaseBank() {
+  if (caseLoading || casesReady) return;
+  caseLoading = true;
+  caseLoadError = '';
+  nameStatus.textContent = '正在背景載入案例庫與人格庫...';
+
+  const casesJob = callBackend('getScenariosFromCSV').then(function(data) {
+    if (!data || data.error) throw new Error((data && data.error) || '沒有資料');
+    if (Object.keys(data).length === 0) throw new Error('案例庫是空的');
+    CASES = data;
+    const select = document.getElementById('case-select');
+    select.innerHTML = '';
+    Object.keys(CASES).sort().forEach(key => {
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = CASES[key].id + ' ' + CASES[key].title;
+      select.appendChild(opt);
+    });
+  });
+  // 人格表載入失敗不擋演練，只是病人少了人格設定
+  const personasJob = callBackend('getPersonasFromCSV').then(function(data) {
+    PERSONAS = (data && !data.error) ? data : {};
+  }).catch(function(e) { console.warn('人格表連線失敗：' + e.message); PERSONAS = {}; });
+
+  Promise.all([casesJob, personasJob]).then(function() {
+    caseLoading = false;
+    casesReady = true;
+    nameStatus.textContent = '✓ 已就緒';
+    // 學員已選「高張情緒演練」但當時資料還沒載完 → 現在自動開始
+    if (emotionModePending) {
+      emotionModePending = false;
+      document.getElementById('mode-modal').style.display = 'none';
+      loadCase(pickRandomCaseId());
+    }
+  }).catch(function(e) {
+    caseLoading = false;
+    caseLoadError = e.message || '連線失敗';
+    nameStatus.textContent = '❌ 案例庫載入失敗，進入後可再試一次';
+    if (emotionModePending) {
+      emotionModePending = false;
+      document.getElementById('mode-status').textContent = '❌ 案例庫載入失敗，請再點一次「高張情緒病人演練」重新載入。';
+    }
+  });
+}
+
 window.onload = function() {
   nameInput.focus();
-
-  let casesDone = false;
-  let personasDone = false;
-
-  function checkBothDone() {
-    if (casesDone && personasDone) {
-      casesReady = true;
-      nameStatus.textContent = '✓ 已就緒';
-
-      if (nameSubmitted) {
-        document.getElementById('name-modal').style.display = 'none';
-        loadCase(pickRandomCaseId());
-      }
-    }
-  }
-
-  callBackend('getScenariosFromCSV')
-    .then(function(data) {
-      if (data.error) { nameStatus.textContent = '❌ 案例載入失敗：' + data.error; return; }
-      CASES = data;
-      const select = document.getElementById('case-select');
-      Object.keys(CASES).sort().forEach(key => {
-        const opt = document.createElement('option');
-        opt.value = key;
-        opt.textContent = CASES[key].id + ' ' + CASES[key].title;
-        select.appendChild(opt);
-      });
-      casesDone = true;
-      checkBothDone();
-    })
-    .catch(function(e) { nameStatus.textContent = '❌ 案例連線失敗：' + e.message; });
-
-  callBackend('getPersonasFromCSV')
-    .then(function(data) {
-      if (data && !data.error) PERSONAS = data;
-      else { console.warn('人格表載入失敗'); PERSONAS = {}; }
-      personasDone = true;
-      checkBothDone();
-    })
-    .catch(function(e) {
-      console.warn('人格表連線失敗：' + e.message);
-      PERSONAS = {};
-      personasDone = true;
-      checkBothDone();
-    });
+  loadCaseBank();
 
   // 背景載入頭像圖庫（載入失敗不阻擋演練，會 fallback 到 emoji）
   callBackend('getAvatarMap')
@@ -904,6 +950,68 @@ let voicesCache = [];
 let currentUtterance = null;
 let currentAudio = null;          // Gemini TTS 的 HTMLAudioElement
 let ttsRequestSeq = 0;            // 序號：舊的 TTS 回來時若序號已過期就丟棄
+
+// ── 手機音訊解鎖 ──
+// 手機瀏覽器（iOS Safari、LINE 內建瀏覽器等）只允許「使用者點擊當下」開始播放聲音。
+// 病人語音是等後端合成完才播，已經不在點擊當下，所以會被擋。
+// 解法：整頁共用同一個 Audio 元件，在使用者第一次點畫面時先用它播一段無聲音檔「解鎖」，
+// 之後同一個元件再換音檔播放，手機就會放行。
+const ttsAudioEl = new Audio();
+ttsAudioEl.setAttribute('playsinline', '');
+let audioUnlocked = false;
+let pendingAudioUrl = null;       // 被擋下來、等使用者點「播放」的音檔
+const SILENT_WAV = 'data:audio/wav;base64,UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==';
+
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
+  try {
+    ttsAudioEl.src = SILENT_WAV;
+    const p = ttsAudioEl.play();
+    if (p && p.then) p.then(() => ttsAudioEl.pause()).catch(() => { audioUnlocked = false; });
+  } catch(e) { audioUnlocked = false; }
+  // 瀏覽器內建語音（備援用）也一起解鎖
+  try {
+    if (typeof speechSynthesis !== 'undefined') {
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      speechSynthesis.speak(u);
+    }
+  } catch(e) {}
+}
+['pointerdown', 'touchend', 'click', 'keydown'].forEach(evt => {
+  document.addEventListener(evt, unlockAudio, { capture: true, passive: true });
+});
+
+// 播放仍被擋下時，在語音按鈕旁顯示「點我播放」
+function showTapToPlay(url) {
+  pendingAudioUrl = url;
+  let btn = document.getElementById('tap-to-play-btn');
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = 'tap-to-play-btn';
+    btn.className = 'voice-chip';
+    btn.style.cssText = 'color:#fbbf24;border-color:#78350f;background:#451a03';
+    btn.textContent = '▶ 點我播放病人語音';
+    btn.addEventListener('click', () => {
+      if (!pendingAudioUrl) { btn.style.display = 'none'; return; }
+      ttsAudioEl.src = pendingAudioUrl;
+      currentAudio = ttsAudioEl;
+      ttsAudioEl.play().then(() => {
+        audioUnlocked = true;
+        btn.style.display = 'none';
+      }).catch(err => console.warn('[TTS] 點擊播放仍失敗:', err));
+    });
+    const controls = document.getElementById('voice-controls');
+    if (controls) controls.insertBefore(btn, controls.firstChild);
+  }
+  btn.style.display = 'inline-block';
+}
+function hideTapToPlay() {
+  pendingAudioUrl = null;
+  const btn = document.getElementById('tap-to-play-btn');
+  if (btn) btn.style.display = 'none';
+}
 
 // ============ 後端 API ============
 // 把 Apps Script 部署網址貼到這裡（結尾一定是 /exec）
@@ -986,7 +1094,8 @@ function computeVoiceParams(level, gender, age) {
   const em = emotionMap[level] || emotionMap[3];
   return {
     rate:   Math.max(0.5, Math.min(2.0, 1.0 + em.rateAdd)),
-    pitch:  Math.max(0.5, Math.min(2.0, genderPitch + ageBand + em.pitchAdd)),
+    // 音高上限 1.35：原本女聲生氣時會拉到 1.68，聽起來像卡通而不是生氣
+    pitch:  Math.max(0.5, Math.min(1.35, genderPitch + ageBand + em.pitchAdd)),
     volume: em.volume
   };
 }
@@ -1007,12 +1116,11 @@ function sanitizeForTTS(text) {
 function stopAllSpeech() {
   try { speechSynthesis.cancel(); } catch(e) {}
   if (currentAudio) {
-    try {
-      currentAudio.pause();
-      currentAudio.src = '';
-    } catch(e) {}
+    // 共用的 Audio 元件只暫停、不清空，清空會讓手機重新鎖住
+    try { currentAudio.pause(); } catch(e) {}
     currentAudio = null;
   }
+  hideTapToPlay();
   const chip = document.getElementById('voice-toggle-btn');
   if (chip) chip.classList.remove('speaking');
 }
@@ -1053,24 +1161,28 @@ function playGeminiAudio(base64Pcm, mimeType, chip) {
     const pcmBytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) pcmBytes[i] = binStr.charCodeAt(i);
 
-    const wav = pcmToWav(pcmBytes, sampleRate);
+    // 新語音模型直接回傳 WAV（開頭是 RIFF），舊模型回傳裸 PCM，需要補檔頭
+    const isWav = pcmBytes[0] === 0x52 && pcmBytes[1] === 0x49 && pcmBytes[2] === 0x46 && pcmBytes[3] === 0x46;
+    const wav = isWav ? pcmBytes : pcmToWav(pcmBytes, sampleRate);
     const blob = new Blob([wav], { type: 'audio/wav' });
     const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
+    const audio = ttsAudioEl;   // 用已解鎖的共用元件，手機才不會擋
+    audio.src = url;
     currentAudio = audio;
 
     const cleanup = () => {
-      URL.revokeObjectURL(url);
       if (chip) chip.classList.remove('speaking');
       if (currentAudio === audio) currentAudio = null;
     };
-    audio.onended = cleanup;
+    audio.onended = () => { cleanup(); URL.revokeObjectURL(url); };
     audio.onerror = cleanup;
 
     if (chip && voiceEnabled) chip.classList.add('speaking');
     audio.play().catch(err => {
       console.warn('[TTS] Audio play error:', err);
       cleanup();
+      // 被瀏覽器擋下（NotAllowedError）→ 顯示「點我播放」讓學員手動播
+      if (err && err.name === 'NotAllowedError') showTapToPlay(url);
     });
   } catch(e) {
     console.warn('[TTS] playGeminiAudio error:', e);
@@ -1079,11 +1191,14 @@ function playGeminiAudio(base64Pcm, mimeType, chip) {
 }
 
 // fallback: 用瀏覽器 Web Speech API（Gemini 失敗或超過 quota 時走這條）
-function speakPatientFallback(clean, gender, age) {
+function speakPatientFallback(clean, gender, age, tries, seq) {
   if (typeof speechSynthesis === 'undefined') return;
+  seq = seq || ttsRequestSeq;
+  if (seq !== ttsRequestSeq) return;            // 已經換下一句或離開，不再唸
   refreshVoicesCache();
   if (voicesCache.length === 0) {
-    setTimeout(() => speakPatientFallback(clean, gender, age), 250);
+    // 有些手機瀏覽器沒有內建語音，最多等 3 秒就放棄
+    if ((tries || 0) < 12) setTimeout(() => speakPatientFallback(clean, gender, age, (tries || 0) + 1, seq), 250);
     return;
   }
 
@@ -1176,6 +1291,7 @@ function initSpeechRecognition() {
   let finalBuf  = '';
 
   recog.onstart = () => {
+    ignoreSpeechResults = false;
     isRecording = true;
     if (micBtn) { micBtn.classList.add('recording'); micBtn.textContent = '🔴'; }
     baseValue = input.value;
@@ -1183,6 +1299,7 @@ function initSpeechRecognition() {
   };
 
   recog.onresult = (e) => {
+    if (ignoreSpeechResults) return;            // 已經送出，不要把剛才的話又填回輸入框
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const transcript = e.results[i][0].transcript;
@@ -1442,9 +1559,29 @@ function setInquiryEnabled(enabled) {
   document.querySelectorAll('.folder-tab').forEach(btn => { btn.disabled = !enabled; });
 }
 
+// 清掉上一場的分數，避免新的一場在等分析時還顯示舊分數
+function resetAnalysisPanel() {
+  ['empathy', 'prof', 'calm', 'sol'].forEach(k => {
+    document.getElementById('s-' + k).textContent = '—';
+    document.getElementById('ss-' + k).textContent = '—';
+    const gap = document.getElementById('g-' + k); gap.textContent = ''; gap.className = 'score-gap';
+    document.getElementById('b-' + k).style.width = '0%';
+  });
+  document.getElementById('result-card-wrap').innerHTML = '';
+  document.getElementById('feedback-text').textContent = '';
+  document.getElementById('save-status').textContent = '';
+  document.getElementById('show-card-btn').classList.remove('show');
+}
+
 function loadCase(caseId, overridePersonaCode) {
   const c = CASES[caseId];
   if (!c) return;
+  const mySession = ++sessionSeq;      // 之前還沒回來的 AI 回覆從這裡開始全部作廢
+  loadingCaseArgs = [caseId, overridePersonaCode];
+  isLoading = false;
+  selfScores = null;
+  document.getElementById('self-eval-modal').classList.remove('show');
+  resetAnalysisPanel();
   currentCase = c;
   // 同步更新頂部下拉選單顯示值（避免下拉與實際載入的案例錯位）
   const selectEl = document.getElementById('case-select');
@@ -1474,10 +1611,6 @@ function loadCase(caseId, overridePersonaCode) {
   document.getElementById('secret-info').classList.add('locked');
   document.getElementById('right-content').classList.remove('ended');
   document.getElementById('analysis-section').classList.remove('show');
-  document.getElementById('result-card-wrap').innerHTML = '';
-  document.getElementById('feedback-text').textContent = '';
-  document.getElementById('save-status').textContent = '';
-  document.getElementById('show-card-btn').classList.remove('show');
   document.getElementById('patient-profile').style.display = 'none';
 
   const personaName = currentPersona ? currentPersona.name : c.personality;
@@ -1499,11 +1632,15 @@ function loadCase(caseId, overridePersonaCode) {
 
   const overlay = document.getElementById('loading-overlay');
   overlay.style.display = 'flex';
+  overlay.querySelector('.spinner').style.display = '';
+  document.getElementById('loading-actions').style.display = 'none';
   document.getElementById('loading-text').textContent = '🚶 下一位病人正走向發藥櫃檯...';
   document.getElementById('loading-sub').textContent = 'AI 正在生成病患背景，請稍候';
 
   callBackend('generatePatient', [c, currentPersona])
     .then(function(p) {
+      if (mySession !== sessionSeq) return;       // 已經換案例或離開
+      if (!p || !p.opening) throw new Error('no patient');
       currentPatient = p;
       overlay.style.display = 'none';
 
@@ -1530,7 +1667,7 @@ function loadCase(caseId, overridePersonaCode) {
         conversationHistory.push({ role: 'site_info', content: '📋 站外資訊：' + currentCase.hidden });
       }
 
-      addMessage('patient', p.opening);
+      addMessage('patient', escHtml(p.opening));
       speakPatient(p.opening);
       conversationHistory.push({ role:'patient_opening', content: p.opening, meta: '[病患設定] ' + p.age + '歲' + p.gender + '，' + p.job + '，' + p.appearance });
       document.getElementById('user-input').disabled = false;
@@ -1539,18 +1676,29 @@ function loadCase(caseId, overridePersonaCode) {
       setInquiryEnabled(true);
       document.getElementById('user-input').focus();
     })
-    .catch(function() {
-      document.getElementById('loading-text').textContent = '⚠️ 病患生成失敗，請重置重試';
+    .catch(function(e) {
+      if (mySession !== sessionSeq) return;
+      console.warn('病人產生失敗：', e);
+      overlay.querySelector('.spinner').style.display = 'none';
+      document.getElementById('loading-text').textContent = '⚠️ 病人還沒準備好';
+      document.getElementById('loading-sub').textContent = friendlyError(e && e.message);
+      document.getElementById('loading-actions').style.display = 'flex';
     });
 }
+document.getElementById('loading-retry').addEventListener('click', () => { if (loadingCaseArgs) loadCase(loadingCaseArgs[0], loadingCaseArgs[1]); });
+document.getElementById('loading-menu').addEventListener('click', () => {
+  document.getElementById('loading-overlay').style.display = 'none';
+  showModeMenu();
+});
 
 function sendMessage() {
   if (isLoading || sessionEnded) return;
   const input = document.getElementById('user-input');
   const text = input.value.trim();
   if (!text) return;
+  const mySession = sessionSeq;
   // 送出前若還在錄音，先停掉；若 AI 還在講，也停掉
-  if (isRecording && speechRecognizer) { try { speechRecognizer.stop(); } catch(e) {} }
+  if (isRecording && speechRecognizer) { ignoreSpeechResults = true; try { speechRecognizer.abort(); } catch(e) {} }
   stopAllSpeech();
   ttsRequestSeq++;
   input.value = '';
@@ -1562,9 +1710,27 @@ function sendMessage() {
   lastQueryType = null;
   document.querySelectorAll('.folder-tab').forEach(b => b.classList.remove('active'));
 
-  addMessage('student', text);
-  conversationHistory.push({ role:'student', content: text });
+  const studentDiv = addMessage('student', escHtml(text));
+  const studentEntry = { role:'student', content: text };
+  conversationHistory.push(studentEntry);
   const loadingDiv = addMessage('patient', '<span class="loading-dots"></span>');
+
+  // AI 沒有回應時：這句話放回輸入框、不算回合，學員不用重打
+  function failTurn(reason) {
+    console.warn('AI 回覆失敗：', reason);
+    isLoading = false;
+    turnCount--;
+    const at = conversationHistory.indexOf(studentEntry);
+    if (at >= 0) conversationHistory.splice(at, 1);
+    studentDiv.remove();
+    loadingDiv.remove();
+    addSystemMessage('⚠️ 病人沒有回應。' + escHtml(friendlyError(reason)) + '。<br>剛才那句話已經放回輸入框，這次不算回合。');
+    if (!input.value) input.value = text;
+    input.disabled = false;
+    document.getElementById('send-btn').disabled = false;
+    document.getElementById('mic-btn').disabled = false;
+    input.focus();
+  }
 
   let personaSection = '';
   if (currentPersona && currentPersona.name) {
@@ -1788,31 +1954,23 @@ JSON 格式規則：
 
   callBackend('callGeminiBackend', [systemPrompt, JSON.stringify(msgs)])
     .then(function(responseStr) {
+      if (mySession !== sessionSeq) return;       // 學員已經離開這一場，舊回覆直接丟掉
       try {
         const data = JSON.parse(responseStr);
-        if (!data.candidates || !data.candidates[0]) {
-          const reason = data.error ? data.error.message : '配額或連線問題';
-          loadingDiv.querySelector('.bubble').textContent = '（API 回應失敗：' + reason + '）';
-          input.disabled = false;
-          document.getElementById('send-btn').disabled = false;
-          document.getElementById('mic-btn').disabled = false;
-          isLoading = false;
-          return;
-        }
+        const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+        const raw = (parts || []).map(x => x.text || '').join('');
+        if (!raw) { failTurn(data.error ? (data.error.message || data.error) : 'AI 沒有產生內容'); return; }
 
-        const raw = data.candidates[0].content.parts[0].text;
-        let speech = raw, delta = 0, endStatus = false, evidence = [];
+        let delta = 0, endStatus = false, evidence = [];
         let stateFields = null;  // 新版狀態欄位（primary_need 等）
+        const split = splitPatientReply(raw);
+        let speech = split.speech;
 
-        const m = raw.match(/\{[\s\S]*?"emotion_delta"[\s\S]*?\}/);
-        if (m) {
-          // 無論解析成功與否，先把 JSON 字串從對白中移除，避免露到病人氣泡
-          speech = raw.replace(m[0], '').trim();
+        if (split.json) {
           try {
             // 清理常見非標準寫法：+20 → 20
-            const cleanJson = m[0].replace(/:\s*\+(\d)/g, ': $1');
-            const parsed = JSON.parse(cleanJson);
-            delta = parsed.emotion_delta || 0;
+            const parsed = JSON.parse(split.json.replace(/:\s*\+(\d)/g, ': $1'));
+            delta = Number(parsed.emotion_delta) || 0;
             endStatus = parsed.end || false;
             evidence = Array.isArray(parsed.evidence) ? parsed.evidence : [];
             // 讀取新版狀態欄位（若 AI 沒回傳這些欄位則保持 null）
@@ -1833,14 +1991,12 @@ JSON 格式規則：
             }
           } catch(e) {
             // JSON.parse 失敗仍用 regex 抓數字備援
-            const deltaMatch = m[0].match(/"emotion_delta"\s*:\s*([+-]?\d+)/);
-            const endMatch   = m[0].match(/"end"\s*:\s*"?(false|success|fail)"?/);
+            const deltaMatch = split.json.match(/"emotion_delta"\s*:\s*([+-]?\d+)/);
+            const endMatch   = split.json.match(/"end"\s*:\s*"?(false|success|fail)"?/);
             if (deltaMatch) delta = parseInt(deltaMatch[1]) || 0;
             if (endMatch)   endStatus = endMatch[1] === 'false' ? false : endMatch[1];
             console.warn('JSON 解析用 regex 備援：delta=' + delta + ', end=' + endStatus);
           }
-        } else {
-          speech = raw.trim();
         }
 
         // 記錄本輪證據，供教師端後台分析用
@@ -1879,7 +2035,7 @@ JSON 格式規則：
           console.warn('AI 沒生成對白，使用情境化 fallback（emotionLevel=' + emotionLevel + '）');
         }
 
-        loadingDiv.querySelector('.bubble').innerHTML = speech;
+        loadingDiv.querySelector('.bubble').textContent = speech;
         conversationHistory.push({ role:'patient_reply', content: speech });
 
         emotionScore = Math.max(0, Math.min(100, emotionScore + delta));
@@ -1891,11 +2047,11 @@ JSON 格式規則：
         if (endStatus && endStatus !== "false") {
           sessionEnded = true;
           setInquiryEnabled(false);
-          setTimeout(() => showAnalysis(endStatus), 600);
+          setTimeout(() => { if (mySession === sessionSeq) showAnalysis(endStatus); }, 600);
         } else if (turnCount >= 5) {
           sessionEnded = true;
           setInquiryEnabled(false);
-          setTimeout(() => showAnalysis(emotionLevel <= 2 ? 'success' : 'ongoing'), 600);
+          setTimeout(() => { if (mySession === sessionSeq) showAnalysis(emotionLevel <= 2 ? 'success' : 'ongoing'); }, 600);
         } else {
           input.disabled = false;
           document.getElementById('send-btn').disabled = false;
@@ -1903,19 +2059,14 @@ JSON 格式規則：
           input.focus();
         }
       } catch(e) {
-        loadingDiv.querySelector('.bubble').textContent = '（回應異常：' + e.message + '）';
-        input.disabled = false;
-        document.getElementById('send-btn').disabled = false;
-        document.getElementById('mic-btn').disabled = false;
+        failTurn(e.message);
+        return;
       }
       isLoading = false;
     })
-    .catch(function() {
-      loadingDiv.querySelector('.bubble').textContent = '（連線失敗，請重試）';
-      input.disabled = false;
-      document.getElementById('send-btn').disabled = false;
-      document.getElementById('mic-btn').disabled = false;
-      isLoading = false;
+    .catch(function(e) {
+      if (mySession !== sessionSeq) return;
+      failTurn(e && e.message);
     });
 }
 
@@ -1955,12 +2106,50 @@ function showAnalysis(endStatus) {
   }
 });
 
-function runAiAnalysis(endStatus) {
-  document.getElementById('secret-info').classList.remove('locked');
-  document.getElementById('right-content').classList.add('ended');
-  document.getElementById('analysis-section').classList.add('show');
+// 儲存紀錄；失敗時顯示「重新儲存」，不會讓紀錄默默消失
+function saveRecord(action, payload, el, isCurrent) {
+  const show = (text, color) => { if (isCurrent()) { el.textContent = text; el.style.color = color; } };
+  show('⏳ 正在儲存紀錄...', '#94a3b8');
+  callBackend(action, [payload]).then(function(status) {
+    if (status !== 'ok') throw new Error(status);
+    show('✓ 紀錄已儲存', '#34d399');
+  }).catch(function(e) {
+    console.warn('儲存失敗：', e);
+    show('⚠️ 紀錄還沒存進去。', '#f87171');
+    if (!isCurrent()) return;
+    const btn = document.createElement('button');
+    btn.className = 'growth-btn primary';
+    btn.style.marginLeft = '8px';
+    btn.textContent = '重新儲存';
+    btn.addEventListener('click', () => saveRecord(action, payload, el, isCurrent));
+    el.appendChild(btn);
+  });
+}
 
-  const historyText = conversationHistory.map(h => {
+// retry：分析失敗後按「重新分析」時傳回同一場的資料
+function runAiAnalysis(endStatus, retry) {
+  // 先把這一場的資料全部記下來。分析要等幾秒，這段時間就算換案例或換人，存檔的還是這一場、這個人。
+  const snap = retry || {
+    session: sessionSeq, caseData: currentCase, persona: currentPersona, patient: currentPatient,
+    pharmacistName: pharmacistName, turnCount: turnCount,
+    startEmotionLevel: startEmotionLevel, endEmotionLevel: emotionLevel,
+    self: selfScores, evidence: evidenceLog.join('\n'), history: conversationHistory.slice(), autoRetried: false
+  };
+  const isCurrent = () => snap.session === sessionSeq;
+  const currentCase_ = snap.caseData;
+  const saveStatus = document.getElementById('save-status');
+  if (isCurrent()) {
+    document.getElementById('feedback-text').textContent = '';
+    saveStatus.textContent = '⏳ AI 教練正在分析，大約需要幾秒鐘...';
+    saveStatus.style.color = '#94a3b8';
+  }
+  if (isCurrent()) {
+    document.getElementById('secret-info').classList.remove('locked');
+    document.getElementById('right-content').classList.add('ended');
+    document.getElementById('analysis-section').classList.add('show');
+  }
+
+  const historyText = snap.history.map(h => {
     if (h.role === 'random_notice')   return h.content;
     if (h.role === 'site_info')       return h.content;
     if (h.role === 'strategy_hint')   return h.content;
@@ -1971,20 +2160,20 @@ function runAiAnalysis(endStatus) {
     return h.content;
   }).join('\n');
 
-  const escalateSection   = currentCase.escalate   ? `\n【升溫觸發（藥師若命中代表溝通失敗行為，由輕到重排列）】\n${currentCase.escalate}` : '';
-  const deescalateSection = currentCase.deescalate ? `\n【降溫觸發（藥師若命中代表有效溝通行為，由輕到重排列）】\n${currentCase.deescalate}` : '';
+  const escalateSection   = currentCase_.escalate   ? `\n【升溫觸發（藥師若命中代表溝通失敗行為，由輕到重排列）】\n${currentCase_.escalate}` : '';
+  const deescalateSection = currentCase_.deescalate ? `\n【降溫觸發（藥師若命中代表有效溝通行為，由輕到重排列）】\n${currentCase_.deescalate}` : '';
 
-  const sopSection = currentCase.sopFlow
-    ? `\n\n【本院正確處理 SOP】\n${currentCase.sopFlow}`
+  const sopSection = currentCase_.sopFlow
+    ? `\n\n【本院正確處理 SOP】\n${currentCase_.sopFlow}`
     : '';
 
   const analysisPrompt = `你是資深藥學教育評審，請根據以下標準嚴謹評分。
 
 【本案例學習目標】
-${currentCase.goal}
+${currentCase_.goal}
 
 【本案例致命失誤】
-${currentCase.fatal}${sopSection}
+${currentCase_.fatal}${sopSection}
 ${escalateSection}${deescalateSection}
 
 【四維評分定義】
@@ -2015,114 +2204,109 @@ ${escalateSection}${deescalateSection}
 【對話記錄】
 ${historyText}`;
 
+  // 失敗：先自動再試一次，還是不行才請學員按「重新分析」。對話資料都還在 snap 裡，不會遺失。
+  function analysisFailed(reason) {
+    console.warn('AI 分析失敗：', reason);
+    if (!snap.autoRetried) {
+      snap.autoRetried = true;
+      if (isCurrent()) saveStatus.textContent = '⏳ AI 教練沒有回應，正在重試...';
+      setTimeout(() => runAiAnalysis(endStatus, snap), 3000);
+      return;
+    }
+    if (!isCurrent()) return;
+    document.getElementById('feedback-text').textContent = '⚠️ AI 分析沒有完成。' + friendlyError(reason) + '。你的對話還在，不用重新演練。';
+    saveStatus.textContent = '';
+    const btn = document.createElement('button');
+    btn.className = 'growth-btn primary';
+    btn.textContent = '重新分析';
+    btn.addEventListener('click', () => runAiAnalysis(endStatus, snap));
+    saveStatus.appendChild(btn);
+  }
+
   callBackend('callGeminiBackend', ['', JSON.stringify([{ role:'user', parts:[{ text: analysisPrompt }] }])])
     .then(function(responseStr) {
+      let s;
       try {
         const data = JSON.parse(responseStr);
-        if (!data.candidates || !data.candidates[0]) {
-          const reason = data.error ? data.error.message : (JSON.stringify(data).substring(0, 200));
-          throw new Error('Gemini API 未回傳結果，可能是超過免費配額。原因：' + reason);
-        }
-
-        let raw = data.candidates[0].content.parts[0].text;
+        const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+        const raw = (parts || []).map(x => x.text || '').join('');
+        if (!raw) throw new Error(data.error ? (data.error.message || data.error) : 'AI 沒有產生內容');
         const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error('Gemini 回傳內容找不到 JSON：' + raw.substring(0, 150));
-        const s = JSON.parse(jsonMatch[0]);
-        lastScores = s;
+        if (!jsonMatch) throw new Error('AI 回傳格式不對');
+        s = JSON.parse(jsonMatch[0]);
+        ['empathy', 'professionalism', 'emotion_control', 'solution_orientation'].forEach(k => {
+          const n = Math.round(Number(s[k]));
+          if (!isFinite(n)) throw new Error('AI 少給了分數：' + k);
+          s[k] = Math.max(0, Math.min(100, n));
+        });
+      } catch(e) { analysisFailed(e.message); return; }
 
-        document.getElementById('s-empathy').textContent = s.empathy;
-        document.getElementById('s-prof').textContent    = s.professionalism;
-        document.getElementById('s-calm').textContent    = s.emotion_control;
-        document.getElementById('s-sol').textContent     = s.solution_orientation;
-        // 自評分數對照
-        if (selfScores) {
-          document.getElementById('ss-empathy').textContent = selfScores.empathy;
-          document.getElementById('ss-prof').textContent    = selfScores.professionalism;
-          document.getElementById('ss-calm').textContent    = selfScores.emotionControl;
-          document.getElementById('ss-sol').textContent     = selfScores.solutionOrientation;
-          // 落差箭頭：>30 分紅色警示
-          function renderGap(id, ai, self) {
-            const diff = self - ai;
-            const el = document.getElementById(id);
-            if (Math.abs(diff) < 5) { el.textContent = ''; el.className = 'score-gap'; return; }
-            const arrow = diff > 0 ? '▲' : '▼';
-            el.textContent = arrow + Math.abs(diff);
-            el.className = 'score-gap ' + (Math.abs(diff) >= 30 ? 'high' : 'low');
-          }
-          renderGap('g-empathy', s.empathy,             selfScores.empathy);
-          renderGap('g-prof',    s.professionalism,     selfScores.professionalism);
-          renderGap('g-calm',    s.emotion_control,     selfScores.emotionControl);
-          renderGap('g-sol',     s.solution_orientation,selfScores.solutionOrientation);
-        }
-        document.getElementById('b-empathy').style.width = s.empathy + '%';
-        document.getElementById('b-prof').style.width = s.professionalism + '%';
-        document.getElementById('b-calm').style.width = s.emotion_control + '%';
-        document.getElementById('b-sol').style.width = s.solution_orientation + '%';
+      if (isCurrent()) showAnalysisResult(s, endStatus, snap);
 
-        let resClass = 'result-ongoing', resText = '📊 演練完成，表現尚可';
-        if (endStatus === 'success') { resClass = 'result-success'; resText = '✓ 通過 — 順利安撫病人完成導引'; }
-        else if (endStatus === 'fail' || endStatus === 'fatal_fail') { resClass = 'result-fail'; resText = '❌ 失敗 — 病人情緒失控演練中斷'; }
-        document.getElementById('result-card-wrap').innerHTML = `<div class="result-card ${resClass}">${resText}</div>`;
-        document.getElementById('feedback-text').textContent = s.feedback;
+      saveRecord('saveSessionToSheet', {
+        caseId: currentCase_.id,
+        caseTitle: currentCase_.title,
+        caseCat: currentCase_.cat,
+        personality: snap.persona ? snap.persona.name : currentCase_.personality,
+        dialogue: historyText,
+        empathy: s.empathy,
+        professionalism: s.professionalism,
+        emotionControl: s.emotion_control,
+        solutionOrientation: s.solution_orientation,
+        result: endStatus,
+        feedback: s.feedback,
+        pharmacistName: snap.pharmacistName,
+        turnCount: snap.turnCount,
+        startEmotionLevel: snap.startEmotionLevel,
+        endEmotionLevel: snap.endEmotionLevel,
+        patientAge: snap.patient.age,
+        patientGender: snap.patient.gender,
+        patientJob: snap.patient.job,
+        selfEmpathy:             snap.self ? snap.self.empathy             : 0,
+        selfProfessionalism:     snap.self ? snap.self.professionalism     : 0,
+        selfEmotionControl:      snap.self ? snap.self.emotionControl      : 0,
+        selfSolutionOrientation: snap.self ? snap.self.solutionOrientation : 0,
+        evidenceLog:             snap.evidence
+      }, saveStatus, isCurrent);
+    })
+    .catch(function(e) { analysisFailed(e && e.message); });
+}
 
-        // 啟用「產生成長卡」按鈕，並記下當前資料
-        lastEndStatus = endStatus;
-        document.getElementById('show-card-btn').classList.add('show');
+function showAnalysisResult(s, endStatus, snap) {
+  lastScores = s;
+  const self = snap.self;
+  const rows = [
+    ['empathy', s.empathy,              self && self.empathy],
+    ['prof',    s.professionalism,      self && self.professionalism],
+    ['calm',    s.emotion_control,      self && self.emotionControl],
+    ['sol',     s.solution_orientation, self && self.solutionOrientation]
+  ];
+  rows.forEach(([k, ai, me]) => {
+    document.getElementById('s-' + k).textContent = ai;
+    document.getElementById('b-' + k).style.width = ai + '%';
+    if (!self) return;
+    document.getElementById('ss-' + k).textContent = me;
+    // 自評與 AI 的落差：5 分以上顯示箭頭，30 分以上標紅色
+    const diff = me - ai, el = document.getElementById('g-' + k);
+    if (Math.abs(diff) < 5) { el.textContent = ''; el.className = 'score-gap'; return; }
+    el.textContent = (diff > 0 ? '▲' : '▼') + Math.abs(diff);
+    el.className = 'score-gap ' + (Math.abs(diff) >= 30 ? 'high' : 'low');
+  });
 
-        const saveStatus = document.getElementById('save-status');
-        saveStatus.textContent = '⏳ 正在儲存記錄...';
-        saveStatus.style.color = '#94a3b8';
+  let resClass = 'result-ongoing', resText = '📊 演練完成，表現尚可';
+  if (endStatus === 'success') { resClass = 'result-success'; resText = '✓ 通過 — 順利安撫病人完成導引'; }
+  else if (endStatus === 'fail' || endStatus === 'fatal_fail') { resClass = 'result-fail'; resText = '❌ 失敗 — 病人情緒失控演練中斷'; }
+  document.getElementById('result-card-wrap').innerHTML = `<div class="result-card ${resClass}">${resText}</div>`;
+  document.getElementById('feedback-text').textContent = s.feedback || '';
 
-        callBackend('saveSessionToSheet', [{
-            caseId: currentCase.id,
-            caseTitle: currentCase.title,
-            caseCat: currentCase.cat,
-            personality: currentPersona ? currentPersona.name : currentCase.personality,
-            dialogue: historyText,
-            empathy: s.empathy,
-            professionalism: s.professionalism,
-            emotionControl: s.emotion_control,
-            solutionOrientation: s.solution_orientation,
-            result: endStatus,
-            feedback: s.feedback,
-            pharmacistName: pharmacistName,
-            turnCount: turnCount,
-            startEmotionLevel: startEmotionLevel,
-            endEmotionLevel: emotionLevel,
-            patientAge: currentPatient.age,
-            patientGender: currentPatient.gender,
-            patientJob: currentPatient.job,
-            selfEmpathy:             selfScores ? selfScores.empathy             : 0,
-            selfProfessionalism:     selfScores ? selfScores.professionalism     : 0,
-            selfEmotionControl:      selfScores ? selfScores.emotionControl      : 0,
-            selfSolutionOrientation: selfScores ? selfScores.solutionOrientation : 0,
-            evidenceLog:             evidenceLog.join('\n')
-          }])
-          .then(function(status) {
-            if (status === 'ok') {
-              saveStatus.textContent = '✓ 記錄已儲存至 Sheet';
-              saveStatus.style.color = '#34d399';
-            } else {
-              saveStatus.textContent = '⚠️ ' + status;
-              saveStatus.style.color = '#f87171';
-            }
-          })
-          .catch(function(e) {
-            saveStatus.textContent = '⚠️ 儲存連線失敗：' + (e.message || e);
-            saveStatus.style.color = '#f87171';
-          });
-
-      } catch(e) {
-        document.getElementById('feedback-text').textContent = '⚠️ 分析解析錯誤：' + e.message;
-        document.getElementById('save-status').textContent = '（因分析失敗，記錄未儲存）';
-        document.getElementById('save-status').style.color = '#f87171';
-      }
-    });
+  // 啟用「產生成長卡」按鈕，並記下當前資料
+  lastEndStatus = endStatus;
+  document.getElementById('show-card-btn').classList.add('show');
 }
 
 document.getElementById('send-btn').addEventListener('click', sendMessage);
 document.getElementById('user-input').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  if (e.key === 'Enter' && !e.shiftKey && !isImeEnter(e)) { e.preventDefault(); sendMessage(); }
 });
 document.getElementById('case-select').addEventListener('change', e => loadCase(e.target.value));
 document.getElementById('reset-btn').addEventListener('click', () => loadCase(document.getElementById('case-select').value));
@@ -2325,5 +2509,1092 @@ document.getElementById('close-card-btn').addEventListener('click', () => {
   document.getElementById('growth-card-modal').classList.remove('show');
 });
 </script>
+<!-- ===================================================================
+     EmoRx 擴充模組：模式選單 / 發藥流程學習（電子處方箋）/ 名人榜
+     2026-12 新增。原本的高張情緒演練程式碼未更動。
+     =================================================================== -->
+<style>
+/* ── 模式選單 ── */
+#mode-modal { position: fixed; inset: 0; background: rgba(6,10,20,0.94); backdrop-filter: blur(8px); display: none; justify-content: center; align-items: center; z-index: 210; padding: 20px; overflow-y: auto; }
+.mode-box { width: 100%; max-width: 760px; text-align: center; }
+.mode-box h2 { font-size: 21px; color: #fef3c7; font-weight: 500; margin-bottom: 6px; }
+.mode-box .mode-sub { font-size: 14px; color: #94a3b8; margin-bottom: 22px; }
+.mode-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 18px; }
+.mode-card { background: #1e293b; border: 0.5px solid #334155; border-radius: 14px; padding: 22px 18px; cursor: pointer; text-align: left; transition: all 0.18s; font-family: inherit; color: inherit; }
+.mode-card:hover:not(:disabled) { border-color: #fbbf24; transform: translateY(-3px); box-shadow: 0 10px 28px rgba(0,0,0,0.5); }
+.mode-card:disabled { opacity: 0.45; cursor: default; }
+.mode-card .mc-icon { font-size: 30px; margin-bottom: 10px; }
+.mode-card .mc-title { font-size: 17px; color: #fef3c7; font-weight: 500; margin-bottom: 6px; }
+.mode-card .mc-desc { font-size: 13px; color: #94a3b8; line-height: 1.6; }
+.mode-card .mc-tag { display: inline-block; margin-top: 10px; font-size: 12px; padding: 2px 9px; border-radius: 12px; background: #451a03; color: #fbbf24; border: 0.5px solid #78350f; }
+.mode-card .mc-tag.soon { background: #1e293b; color: #64748b; border-color: #334155; }
+.mode-footer { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+.mode-footer button { font-size: 14px; padding: 9px 18px; border-radius: 8px; border: 0.5px solid #78350f; background: #451a03; color: #fbbf24; cursor: pointer; font-family: inherit; }
+.mode-footer button.ghost { border-color: #334155; background: #0f172a; color: #94a3b8; }
+.mode-footer button:hover { filter: brightness(1.15); }
+#mode-status { font-size: 13px; color: #94a3b8; margin-top: 12px; min-height: 16px; }
+.scenario-pick { display: none; margin-top: 4px; }
+.scenario-pick.show { display: block; }
+.scenario-list { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0 18px; }
+
+/* ── 名人榜 ── */
+#leader-modal { position: fixed; inset: 0; background: rgba(6,10,20,0.94); backdrop-filter: blur(8px); display: none; justify-content: center; align-items: flex-start; z-index: 260; padding: 30px 20px; overflow-y: auto; }
+.leader-box { width: 100%; max-width: 860px; }
+.leader-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+.leader-head h2 { font-size: 21px; color: #fef3c7; font-weight: 500; }
+.leader-head h2 span { color: #fbbf24; }
+.leader-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.leader-col { background: #1e293b; border: 0.5px solid #334155; border-radius: 12px; padding: 16px; }
+.leader-col h3 { font-size: 15px; color: #fbbf24; font-weight: 500; margin-bottom: 4px; }
+.leader-col .lc-sub { font-size: 12px; color: #64748b; margin-bottom: 12px; }
+.leader-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 0.5px solid #293548; font-size: 14px; }
+.leader-row:last-child { border-bottom: none; }
+.leader-rank { width: 26px; height: 26px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; background: #0f172a; color: #94a3b8; flex-shrink: 0; }
+.leader-rank.r1 { background: #fbbf24; color: #1e293b; }
+.leader-rank.r2 { background: #cbd5e1; color: #1e293b; }
+.leader-rank.r3 { background: #d97706; color: #1e293b; }
+.leader-name { flex: 1; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leader-name.me { color: #7dd3fc; font-weight: 500; }
+.leader-val { color: #fef3c7; font-weight: 500; white-space: nowrap; }
+.leader-val small { color: #64748b; font-weight: 400; margin-left: 3px; }
+.leader-empty { color: #64748b; font-size: 13px; padding: 16px 0; text-align: center; }
+.leader-note { font-size: 12px; color: #64748b; margin-top: 14px; text-align: center; }
+
+/* ── 流程學習主畫面 ── */
+#flow-app { position: fixed; inset: 0; background: #060a14; display: none; z-index: 150; padding: 12px; }
+#flow-app.show { display: flex; }
+.flow-wrap { display: flex; flex-direction: column; width: 100%; max-width: 1400px; margin: 0 auto; background: #0f172a; border: 0.5px solid #334155; border-radius: 12px; overflow: hidden; }
+.flow-top { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #1e293b; border-bottom: 0.5px solid #334155; flex-shrink: 0; flex-wrap: wrap; }
+.flow-top .ft-title { font-size: 15px; color: #fef3c7; font-weight: 500; }
+.flow-top .ft-tag { font-size: 12px; padding: 3px 10px; border-radius: 12px; background: #451a03; color: #fbbf24; border: 0.5px solid #78350f; }
+.flow-top .ft-progress { flex: 1; min-width: 120px; height: 6px; background: #0f172a; border-radius: 3px; overflow: hidden; }
+.flow-top .ft-progress div { height: 100%; width: 0; background: #fbbf24; transition: width 0.4s; }
+.flow-top button { font-size: 13px; padding: 5px 12px; border-radius: 6px; border: 0.5px solid #334155; background: #0f172a; color: #cbd5e1; cursor: pointer; font-family: inherit; }
+.flow-top button:hover { background: #293548; color: #fef3c7; }
+.flow-body { display: flex; flex: 1; min-height: 0; }
+.flow-left { width: 360px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 0.5px solid #334155; min-height: 0; }
+.flow-patient { display: flex; gap: 10px; align-items: center; padding: 12px 14px; border-bottom: 0.5px solid #334155; }
+.flow-patient .fp-ava { width: 48px; height: 48px; border-radius: 50%; background: #334155 center/cover; display: flex; align-items: center; justify-content: center; font-size: 22px; flex-shrink: 0; }
+.flow-patient .fp-name { font-size: 15px; color: #fef3c7; font-weight: 500; }
+.flow-patient .fp-sub { font-size: 12.5px; color: #94a3b8; }
+#flow-log { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.fl-msg { max-width: 92%; padding: 9px 12px; border-radius: 10px; font-size: 14.5px; line-height: 1.6; }
+.fl-msg.patient { align-self: flex-start; background: #293548; color: #e2e8f0; border: 0.5px solid #334155; border-radius: 2px 10px 10px 10px; }
+.fl-msg.me { align-self: flex-end; background: #451a03; color: #fef3c7; border: 0.5px solid #78350f; border-radius: 10px 2px 10px 10px; }
+.fl-msg.coach-ok { align-self: center; max-width: 100%; background: #052e1b; color: #86efac; border: 0.5px solid #166534; font-size: 13.5px; }
+.fl-msg.coach-bad { align-self: center; max-width: 100%; background: #3b0a0a; color: #fca5a5; border: 0.5px solid #7f1d1d; font-size: 13.5px; }
+.fl-msg.task { align-self: center; max-width: 100%; background: #1e1b3a; color: #ddd6fe; border: 0.5px dashed #6b5cb8; font-size: 13.5px; }
+.fl-msg.task b { color: #c4b5fd; }
+.fl-msg.task .hint-link { display: inline-block; margin-top: 6px; color: #a78bfa; cursor: pointer; text-decoration: underline; font-size: 12.5px; }
+.fl-msg.task .hint-text { display: block; margin-top: 6px; color: #fef3c7; font-size: 13px; }
+#flow-choices { padding: 10px 14px 14px; border-top: 0.5px solid #334155; background: #1e293b; display: flex; flex-direction: column; gap: 8px; }
+#flow-choices:empty { display: none; }
+.fc-q { font-size: 14px; color: #fef3c7; font-weight: 500; margin-bottom: 2px; }
+.fc-opt { text-align: left; font-size: 14px; padding: 10px 12px; border-radius: 8px; border: 0.5px solid #475569; background: #0f172a; color: #e2e8f0; cursor: pointer; font-family: inherit; line-height: 1.5; transition: all 0.15s; }
+.fc-opt:hover:not(:disabled) { border-color: #fbbf24; background: #1a2438; }
+.fc-opt:disabled { opacity: 0.4; cursor: default; text-decoration: line-through; }
+.fc-continue { align-self: flex-end; font-size: 14px; padding: 8px 18px; border-radius: 8px; border: none; background: #fbbf24; color: #1e293b; cursor: pointer; font-family: inherit; font-weight: 500; }
+
+.flow-right { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: auto; background: #0b1220; }
+/* 櫃檯（病人遞上的東西） */
+.counter { display: flex; gap: 12px; padding: 12px 14px; border-bottom: 0.5px solid #334155; background: #111a2e; align-items: stretch; flex-wrap: wrap; }
+.counter-label { font-size: 12px; color: #64748b; writing-mode: vertical-rl; letter-spacing: 3px; align-self: center; }
+.ctr-item { width: 132px; background: #f8fafc; color: #1e293b; border-radius: 8px; padding: 8px; cursor: pointer; border: 2px solid transparent; transition: all 0.15s; font-family: inherit; text-align: center; position: relative; }
+.ctr-item:hover { border-color: #fbbf24; transform: translateY(-2px); }
+.ctr-item .ci-title { font-size: 11.5px; font-weight: 600; margin-bottom: 4px; line-height: 1.3; }
+.ctr-item .ci-qr { width: 64px; height: 64px; margin: 0 auto 4px; background:
+  repeating-linear-gradient(90deg,#111 0 3px,transparent 3px 6px),
+  repeating-linear-gradient(0deg,#111 0 3px,transparent 3px 7px); opacity: 0.85; border: 4px solid #111; }
+.ctr-item .ci-bar { height: 26px; margin: 6px 4px; background: repeating-linear-gradient(90deg,#111 0 2px,transparent 2px 4px,#111 4px 5px,transparent 5px 8px); }
+.ctr-item .ci-sub { font-size: 10.5px; color: #64748b; }
+.ctr-item.phone { background: #1e293b; color: #f1f5f9; border-radius: 16px; }
+.ctr-item.phone .ci-sub { color: #94a3b8; }
+.ctr-item.phone .ci-qr { background-color: #fff; }
+.ctr-item.bag { background: #fef9c3; }
+.ctr-item.used { border-color: #16a34a; }
+.ctr-item.used::after { content: '✓ 已刷'; position: absolute; top: -9px; right: -6px; font-size: 11px; color: #fff; background: #16a34a; border-radius: 10px; padding: 1px 7px; font-weight: 700; }
+
+/* 模擬發藥系統（教學模擬，僅保留練習需要的欄位） */
+.sys-area { position: relative; padding: 14px; flex: 1; min-height: 520px; }
+.sim-badge { position: absolute; top: 17px; right: 20px; z-index: 30; font-size: 10.5px; line-height: 17px; padding: 0 8px; border-radius: 10px; background: rgba(15,23,42,0.75); color: #fbbf24; border: 0.5px solid #78350f; pointer-events: none; }
+.sys-win { background: #1aa69a; border: 1px solid #0e5f58; border-radius: 4px; font-family: 'Microsoft JhengHei', 'PingFang TC', sans-serif; font-size: 12.5px; color: #111; box-shadow: 0 8px 24px rgba(0,0,0,0.5); min-width: 640px; }
+.sys-title { background: #f1f5f9; color: #111; padding: 3px 8px; font-size: 12px; border-bottom: 1px solid #94a3b8; }
+.sys-menu { display: flex; gap: 2px; background: #f8fafc; border-bottom: 1px solid #94a3b8; padding: 1px 4px; position: relative; flex-wrap: wrap; }
+.sys-menu span { padding: 2px 7px; cursor: pointer; font-size: 12px; }
+.sys-menu span:hover { background: #cbd5e1; }
+.sys-dropdown { position: absolute; top: 100%; left: 4px; background: #fff; border: 1px solid #64748b; box-shadow: 2px 2px 6px rgba(0,0,0,0.3); z-index: 20; display: none; min-width: 220px; }
+.sys-dropdown.show { display: block; }
+.sys-dropdown div { padding: 3px 12px; font-size: 12px; cursor: pointer; }
+.sys-dropdown div:hover { background: #2563eb; color: #fff; }
+.sys-dropdown div.sep { border-top: 1px solid #cbd5e1; margin-top: 2px; padding-top: 4px; }
+.sys-grid { display: grid; grid-template-columns: 70px 1fr 50px 1fr 50px 1fr; gap: 4px 6px; padding: 8px 10px; align-items: center; }
+.sys-grid label { color: #7f1d1d; font-weight: 600; font-size: 12px; text-align: right; }
+.sys-field { background: #ccfbf1; border: 1px solid #0f766e; min-height: 20px; padding: 1px 4px; font-size: 12px; color: #1e3a8a; overflow: hidden; white-space: nowrap; }
+.sys-field.wide { grid-column: span 3; }
+.sys-btnrow { display: flex; gap: 6px; padding: 0 10px 8px; flex-wrap: wrap; }
+.sys-btn { background: #e2e8f0; border: 1px solid #475569; border-radius: 2px; padding: 2px 10px; font-size: 12px; cursor: pointer; font-family: inherit; color: #111; }
+.sys-btn:hover { background: #fff; }
+.sys-btn.fkey { color: #b91c1c; font-weight: 600; background: transparent; border: none; }
+.sys-btn.fkey:hover { text-decoration: underline; background: rgba(255,255,255,0.4); }
+.sys-note { background: #fffde7; margin: 0 10px 8px; min-height: 46px; border: 1px solid #94a3b8; padding: 4px 6px; font-size: 12px; color: #7f1d1d; }
+.sys-msgbar { background: #f87171; color: #111; padding: 3px 10px; font-size: 12.5px; min-height: 22px; font-weight: 600; }
+.sys-msgbar.ok { background: #86efac; }
+.sys-tabs { display: flex; gap: 2px; padding: 4px 10px 0; background: #e2e8f0; }
+.sys-tab { padding: 3px 10px; background: #cbd5e1; border: 1px solid #94a3b8; border-bottom: none; cursor: pointer; font-size: 12px; }
+.sys-tab.active { background: #fff; font-weight: 600; outline: 2px solid #dc2626; }
+.sys-table { width: 100%; border-collapse: collapse; background: #fff; font-size: 12px; }
+.sys-table th { background: #84cc16; padding: 2px 4px; border: 1px solid #65a30d; font-weight: 600; text-align: left; }
+.sys-table td { padding: 3px 4px; border: 1px solid #cbd5e1; height: 22px; }
+.sys-table tr.new td { background: #fbcfe8; }
+
+/* 電子處方箋輸入檢核視窗 */
+.ecr-dlg { position: absolute; top: 70px; left: 120px; width: 600px; max-width: calc(100% - 40px); background: #fef08a; border: 1px solid #475569; box-shadow: 4px 6px 20px rgba(0,0,0,0.55); font-family: 'Microsoft JhengHei', 'PingFang TC', sans-serif; font-size: 12.5px; color: #111; display: none; z-index: 10; }
+.ecr-dlg.show { display: block; }
+.ecr-title { background: #fff; padding: 3px 8px; font-size: 12px; display: flex; justify-content: space-between; border-bottom: 1px solid #94a3b8; }
+.ecr-top { display: grid; grid-template-columns: 90px 1fr 1fr; gap: 3px 6px; padding: 6px 8px; align-items: center; }
+.ecr-top label { color: #1e3a8a; font-weight: 600; text-align: right; font-size: 12px; }
+.ecr-field { background: #67e8f9; min-height: 18px; padding: 1px 4px; border: 1px solid #0e7490; font-size: 12px; white-space: nowrap; overflow: hidden; }
+.ecr-field.plain { background: transparent; border: none; color: #1e3a8a; }
+.ecr-checks { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 10px; padding: 0 10px 4px; font-size: 11.5px; color: #b91c1c; }
+.ecr-checks span::before { content: '☐ '; color: #334155; }
+.ecr-checks span.on::before { content: '☑ '; color: #15803d; font-weight: 700; }
+.ecr-checks span.on { color: #15803d; font-weight: 600; }
+#flow-task-bar { display: none; }
+.ecr-vcard { padding: 0 10px 4px; font-size: 11.5px; color: #334155; }
+.ecr-bar { background: #4ade80; padding: 1px 8px; font-size: 12px; font-weight: 600; color: #b91c1c; }
+.ecr-qr { background: #fff; margin: 0 8px; min-height: 40px; border: 1px solid #94a3b8; padding: 4px 6px; font-family: Consolas, monospace; font-size: 11px; color: #111; word-break: break-all; }
+.ecr-msg { background: #fca5a5; padding: 3px 8px; font-size: 12.5px; font-weight: 600; min-height: 22px; margin-top: 6px; }
+.ecr-msg.ok { background: #86efac; }
+.ecr-table-wrap { margin: 6px 8px; min-height: 70px; background: #e7e5e4; border: 1px solid #a8a29e; }
+.ecr-foot { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; border-top: 1px solid #a16207; flex-wrap: wrap; gap: 6px; }
+.ecr-fkeys { display: flex; gap: 10px; }
+.ecr-side { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+
+/* 小提示（不會用到的功能等） */
+#flow-toast { position: fixed; left: 50%; top: 62px; transform: translateX(-50%); background: #1e293b; color: #fef3c7; border: 0.5px solid #fbbf24; border-radius: 10px; padding: 10px 18px; font-size: 14px; z-index: 400; display: none; box-shadow: 0 10px 30px rgba(0,0,0,0.6); max-width: 90vw; text-align: center; }
+#flow-toast.bad { border-color: #f87171; color: #fecaca; }
+
+/* 結果視窗 */
+#flow-result { position: fixed; inset: 0; background: rgba(6,10,20,0.92); backdrop-filter: blur(6px); display: none; justify-content: center; align-items: center; z-index: 300; padding: 20px; }
+#flow-result.show { display: flex; }
+.fr-box { background: #1e293b; border: 0.5px solid #334155; border-radius: 14px; width: 100%; max-width: 520px; padding: 26px 28px; max-height: 90vh; overflow-y: auto; }
+.fr-box h2 { font-size: 19px; color: #fef3c7; font-weight: 500; text-align: center; margin-bottom: 4px; }
+.fr-box .fr-sub { text-align: center; font-size: 13px; color: #94a3b8; margin-bottom: 18px; }
+.fr-score { text-align: center; font-size: 56px; color: #fbbf24; font-weight: 500; line-height: 1; }
+.fr-score small { font-size: 20px; color: #94a3b8; }
+.fr-stats { display: flex; justify-content: center; gap: 22px; margin: 12px 0 18px; font-size: 13px; color: #94a3b8; }
+.fr-stats b { color: #fef3c7; font-weight: 500; }
+.fr-errors { background: #0f172a; border-radius: 8px; padding: 10px 14px; font-size: 13.5px; color: #cbd5e1; line-height: 1.7; margin-bottom: 14px; }
+.fr-errors h4 { font-size: 13px; color: #fca5a5; font-weight: 500; margin-bottom: 4px; }
+.fr-errors.clean h4 { color: #86efac; }
+.fr-btns { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+.fr-btns button { font-size: 14px; padding: 9px 16px; border-radius: 8px; border: 0.5px solid #334155; background: #0f172a; color: #cbd5e1; cursor: pointer; font-family: inherit; }
+.fr-btns button.primary { background: #fbbf24; color: #1e293b; border: none; font-weight: 500; }
+#fr-save { text-align: center; font-size: 12.5px; color: #94a3b8; margin-top: 12px; min-height: 16px; }
+
+/* 櫃檯物品改成橫排小卡，省下高度給系統畫面（矮螢幕、平板、手機） */
+@media (max-height: 800px), (max-width: 900px) {
+  .counter { padding: 8px 14px; gap: 10px; }
+  .counter-label { display: none; }
+  .ctr-item { width: auto; min-width: 176px; display: grid; grid-template-columns: 40px 1fr; column-gap: 10px; align-content: center; text-align: left; padding: 6px 12px 6px 8px; }
+  .ctr-item .ci-title { grid-column: 2; grid-row: 1; margin: 0; align-self: end; }
+  .ctr-item .ci-sub { grid-column: 2; grid-row: 2; align-self: start; }
+  .ctr-item .ci-qr, .ctr-item .ci-bar { grid-column: 1; grid-row: 1 / 3; width: 40px; height: 40px; margin: 0; }
+  .ctr-item .ci-bar { height: 34px; align-self: center; }
+}
+/* 醫院常見的 1366×768 螢幕：視窗往上移，F8、F9 才不會落在畫面外 */
+@media (max-height: 800px) and (min-width: 901px) {
+  .ecr-dlg { top: 40px; }
+}
+@media (max-height: 640px) and (min-width: 901px) {
+  #flow-app { padding: 0; }
+  .flow-top { padding: 6px 14px; }
+  .sys-area { padding: 8px 14px; }
+  .sim-badge { top: 11px; }
+  .ecr-dlg { top: 12px; }
+}
+
+@media (max-width: 900px) {
+  .mode-cards, .leader-grid, .scenario-list { grid-template-columns: 1fr; }
+  #flow-app { padding: 0; }
+  .flow-wrap { border-radius: 0; }
+  /* 整頁一起捲動，不要一格一格各自捲 */
+  .flow-body { flex-direction: column; overflow-y: auto; }
+  .flow-left { width: 100%; flex: none; border-right: none; border-bottom: 0.5px solid #334155; }
+  .flow-right { flex: none; overflow: visible; }
+  #flow-log { max-height: 260px; }
+  #flow-task-bar { display: block; position: sticky; top: 0; z-index: 25; background: #1e1b3a; color: #ddd6fe; border-bottom: 1px dashed #6b5cb8; font-size: 14px; font-weight: 500; padding: 9px 14px; }
+  .sys-area { flex: none; min-height: 0; padding: 10px; }
+  .sim-badge { top: 13px; right: 16px; }
+  .ecr-dlg { left: 60px; top: 40px; }
+}
+
+/* 手機：不縮小字，改成單欄；開啟檢核視窗時先收起主畫面 */
+@media (max-width: 700px) {
+  .sim-badge { display: none; }   /* 視窗標題已經寫「教學模擬」 */
+  .counter { flex-direction: column; }
+  .sys-win { min-width: 0; }
+  .sys-area.dlg-open > .sys-win { display: none; }
+  .sys-table-wrap, .ecr-table-wrap { overflow-x: auto; }
+  .sys-table { min-width: 560px; }
+  .sys-menu span { padding: 9px 8px; }
+  .sys-dropdown div { padding: 9px 12px; font-size: 13px; }
+  .sys-tab { padding: 10px 14px; font-size: 13px; }
+  .sys-btn { padding: 10px 12px; font-size: 13px; }
+  .sys-grid { grid-template-columns: 74px 1fr 34px 1fr; }
+  .sys-grid #m-time { grid-column: span 3; }
+  .sys-grid label:empty, .sys-grid label:empty + div { display: none; }
+  .ecr-dlg { position: relative; top: 0; left: 0; width: 100%; max-width: none; }
+  .ecr-top { grid-template-columns: 88px 1fr; }
+  .ecr-top > div:empty:not(.ecr-field), .ecr-field.plain:empty { display: none; }
+  .ecr-field.plain { grid-column: 2; }
+  .ecr-checks { grid-template-columns: 1fr; font-size: 12.5px; }
+  .ecr-fkeys { flex-wrap: wrap; gap: 4px; }
+  .ecr-side { width: 100%; }
+}
+</style>
+
+<div id="mode-modal">
+  <div class="mode-box">
+    <h2 id="mode-hello">選擇今天的練習</h2>
+    <div class="mode-sub">兩種模式的紀錄都會存在同一個姓名底下</div>
+    <div id="mode-main">
+      <div class="mode-cards">
+        <button class="mode-card" id="mode-emotion">
+          <div class="mc-icon">🔥</div>
+          <div class="mc-title">高張情緒病人演練</div>
+          <div class="mc-desc">AI 病人帶著情緒來到窗口，用對話安撫並解決問題，結束後自評並看 AI 評分。</div>
+          <span class="mc-tag">AI 對話 · 自由回應</span>
+        </button>
+        <button class="mode-card" id="mode-flow">
+          <div class="mc-icon">📱</div>
+          <div class="mc-title">發藥流程學習</div>
+          <div class="mc-desc">電子處方箋發藥流程：在模擬發藥系統上實際操作，並回答病人的問題。</div>
+          <span class="mc-tag">選擇題 · 模擬操作</span>
+        </button>
+        <button class="mode-card" id="mode-vcard" disabled>
+          <div class="mc-icon">🪪</div>
+          <div class="mc-title">虛擬健保卡</div>
+          <div class="mc-desc">引導病人開啟虛擬健保卡並完成讀卡。</div>
+          <span class="mc-tag soon">即將推出</span>
+        </button>
+      </div>
+    </div>
+    <div class="scenario-pick" id="scenario-pick">
+      <div class="mode-sub" style="margin-bottom:0">電子處方箋發藥流程 · 選擇情境</div>
+      <div class="scenario-list" id="scenario-list"></div>
+    </div>
+    <div class="mode-footer">
+      <button id="mode-leader-btn">🏆 EmoRx 名人榜</button>
+      <button class="ghost" id="mode-back-btn" style="display:none">← 返回模式選單</button>
+      <button class="ghost" id="mode-rename-btn">更換姓名</button>
+    </div>
+    <div id="mode-status"></div>
+  </div>
+</div>
+
+<div id="leader-modal">
+  <div class="leader-box">
+    <div class="leader-head">
+      <h2><span>🏆</span> EmoRx 名人榜</h2>
+      <button class="growth-btn" id="leader-close">關閉</button>
+    </div>
+    <div class="leader-grid" id="leader-grid"><div class="leader-empty">載入中...</div></div>
+    <div class="leader-note">累計全部紀錄 · 各榜列前五名 · 同一個人請固定用同一個姓名登入</div>
+  </div>
+</div>
+
+<div id="flow-app">
+  <div class="flow-wrap">
+    <div class="flow-top">
+      <span class="ft-title">發藥流程學習</span>
+      <span class="ft-tag" id="ft-scenario">—</span>
+      <div class="ft-progress"><div id="ft-bar"></div></div>
+      <span id="ft-count" style="font-size:12.5px;color:#94a3b8">0 / 0</span>
+      <button id="ft-restart">⟳ 重新開始</button>
+      <button id="ft-exit">☰ 回到模式選單</button>
+    </div>
+    <div class="flow-body">
+      <div class="flow-left">
+        <div class="flow-patient">
+          <div class="fp-ava" id="fp-ava">🧑</div>
+          <div>
+            <div class="fp-name" id="fp-name">—</div>
+            <div class="fp-sub" id="fp-sub">—</div>
+          </div>
+        </div>
+        <div id="flow-log"></div>
+        <div id="flow-choices"></div>
+      </div>
+      <div class="flow-right">
+        <div id="flow-task-bar" style="display:none"></div>
+        <div class="counter" id="counter">
+          <div class="counter-label">發藥櫃檯</div>
+        </div>
+        <div class="sys-area">
+          <div class="sim-badge">教學模擬</div>
+          <!-- 主畫面 -->
+          <div class="sys-win" id="sys-main">
+            <div class="sys-title">藥局條碼確認程式（教學模擬版）</div>
+            <div class="sys-menu">
+              <span data-act="menu_U">查詢維護(U)</span>
+              <span data-act="unused">F8重查(F)</span>
+              <span data-act="unused">F11更換藥師(1)</span>
+              <span data-act="unused">F12說明(2)</span>
+              <span data-act="unused">連處轉檔(V)</span>
+              <span data-act="unused">[C棟]慢箋預約(C)</span>
+              <span data-act="unused">[H棟]慢箋預約(H)</span>
+              <span data-act="unused">IC卡設定(I)</span>
+              <span data-act="unused">系統設定(Z)</span>
+              <div class="sys-dropdown" id="sys-dropdown">
+                <div data-act="unused">回收二個月領藥之慢性連續處方箋(N)</div>
+                <div data-act="unused">未刷條碼查詢(O)</div>
+                <div data-act="unused">藥局病患訊息(P)</div>
+                <div data-act="unused">雲端藥歷(Q)</div>
+                <div data-act="unused">調劑紀錄查詢(R)</div>
+                <div data-act="unused">慢箋預約查詢/取消(S)</div>
+                <div data-act="unused">預約慢箋未領作廢作業(T)</div>
+                <div data-act="unused">藥局看板維護(U)</div>
+                <div data-act="unused">藥師簽入簽出(V)</div>
+                <div class="sep" data-act="unused">支援簡訊(W)</div>
+                <div data-act="unused">ADC發送(A)</div>
+                <div data-act="unused">ADC發送-JSON(D)</div>
+                <div data-act="unused">病人安全通報(X)</div>
+                <div data-act="menu_Y">電子處方箋輸入檢核(Y)</div>
+              </div>
+            </div>
+            <div class="sys-grid">
+              <label>門急號</label><div class="sys-field" id="m-opd"></div>
+              <label>姓名</label><div class="sys-field" id="m-name"></div>
+              <label>科</label><div class="sys-field" id="m-dept"></div>
+              <label>病號</label><div class="sys-field" id="m-chart"></div>
+              <label>醫</label><div class="sys-field" id="m-doc"></div>
+              <label>身分</label><div class="sys-field" id="m-id"></div>
+              <label>領日庫號筆</label><div class="sys-field wide" id="m-rxno"></div>
+              <label>時間</label><div class="sys-field" id="m-time"></div>
+              <label>領退狀態</label><div class="sys-field wide" id="m-status">無領藥紀錄!!</div>
+              <label></label><div></div>
+            </div>
+            <div class="sys-btnrow">
+              <button class="sys-btn" data-act="unused">F1確認</button>
+              <button class="sys-btn" data-act="unused">F4解鎖</button>
+              <button class="sys-btn" data-act="unused">F5誤掃</button>
+              <button class="sys-btn" data-act="unused">F7清除</button>
+            </div>
+            <div class="sys-note" id="m-note">[過敏史] 無</div>
+            <div class="sys-msgbar" id="m-msg">[0/0] 請刷入藥袋</div>
+            <div class="sys-tabs">
+              <div class="sys-tab" data-act="tab_rx" id="m-tab-rx">處方內容</div>
+              <div class="sys-tab" data-act="unused">電子處方內容</div>
+            </div>
+            <div class="sys-table-wrap"><table class="sys-table">
+              <thead><tr><th>狀</th><th>領號</th><th>筆</th><th>藥品名稱</th><th>用量</th><th>單位</th><th>用法</th><th>途徑</th><th>總量</th></tr></thead>
+              <tbody id="m-rows"><tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr></tbody>
+            </table></div>
+          </div>
+
+          <!-- 電子處方箋輸入檢核 -->
+          <div class="ecr-dlg" id="ecr-dlg">
+            <div class="ecr-title"><span>電子處方箋輸入檢核（教學模擬）</span><span style="cursor:pointer" data-act="unused">✕</span></div>
+            <div class="ecr-top">
+              <label>病歷號</label><div class="ecr-field" id="e-chart"></div><div></div>
+              <label>身分證</label><div class="ecr-field" id="e-id"></div><div class="ecr-field plain" id="e-slip"></div>
+              <label>調劑類別次數</label><div class="ecr-field" id="e-kind"></div><div class="ecr-field plain" id="e-count"></div>
+            </div>
+            <div class="ecr-vcard">☐ 呼叫虛擬健保卡</div>
+            <div class="ecr-checks">
+              <span id="ck-qr">QRCode解析</span>
+              <span id="ck-cnt">調劑次數查詢</span>
+              <span id="ck-up">上傳調劑註記</span>
+              <span id="ck-done">上傳發藥確認</span>
+            </div>
+            <div class="ecr-bar">QRCode刷入</div>
+            <div class="ecr-qr" id="e-qr"></div>
+            <div class="ecr-msg" id="e-msg"></div>
+            <div class="ecr-table-wrap">
+              <table class="sys-table">
+                <thead><tr><th>領號</th><th>筆</th><th>藥品名稱</th><th>用量</th><th>單位</th><th>用法</th><th>途徑</th><th>總量</th><th>天數</th></tr></thead>
+                <tbody id="e-rows"></tbody>
+              </table>
+            </div>
+            <div class="ecr-foot">
+              <div class="ecr-fkeys">
+                <button class="sys-btn fkey" data-act="unused">F7 清除</button>
+                <button class="sys-btn fkey" data-act="f8">F8 解析-健保署</button>
+                <button class="sys-btn fkey" data-act="f9">F9 帶回</button>
+                <button class="sys-btn fkey" data-act="unused">F10 離開</button>
+              </div>
+              <div class="ecr-side">
+                <button class="sys-btn" data-act="unused">調劑次數查詢</button>
+                <button class="sys-btn" data-act="unused">上傳調劑註記</button>
+                <button class="sys-btn" data-act="unused">發藥確認</button>
+                <button class="sys-btn" data-act="unused">取消調劑註記</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="flow-toast"></div>
+
+<div id="flow-result">
+  <div class="fr-box">
+    <h2>練習完成</h2>
+    <div class="fr-sub" id="fr-sub">—</div>
+    <div class="fr-score" id="fr-score">—<small>%</small></div>
+    <div style="text-align:center;font-size:12.5px;color:#94a3b8;margin-top:6px">一次就答對（做對）的比例</div>
+    <div class="fr-stats">
+      <span>檢核點 <b id="fr-total">0</b></span>
+      <span>錯誤 <b id="fr-err">0</b> 次</span>
+      <span>用時 <b id="fr-time">0</b></span>
+    </div>
+    <div class="fr-errors" id="fr-errors"></div>
+    <div class="fr-btns">
+      <button class="primary" id="fr-again">再練一次</button>
+      <button id="fr-other">換一個情境</button>
+      <button id="fr-menu">回到模式選單</button>
+    </div>
+    <div id="fr-save"></div>
+  </div>
+</div>
+
+<script>
+// =====================================================================
+// 模式選單
+// =====================================================================
+let emotionModePending = false;   // 選了情緒演練但案例庫還沒載完
+
+function showModeMenu() {
+  sessionSeq++;                       // 離開目前這一場：還沒回來的 AI 回覆作廢
+  emotionModePending = false;
+  if (isRecording && speechRecognizer) { ignoreSpeechResults = true; try { speechRecognizer.abort(); } catch(e) {} }
+  document.getElementById('self-eval-modal').classList.remove('show');
+  stopAllSpeech();
+  ttsRequestSeq++;
+  document.getElementById('mode-hello').textContent = (pharmacistName ? pharmacistName + ' 藥師，' : '') + '選擇今天的練習';
+  document.getElementById('mode-main').style.display = '';
+  document.getElementById('scenario-pick').classList.remove('show');
+  document.getElementById('mode-back-btn').style.display = 'none';
+  document.getElementById('mode-status').textContent = '';
+  document.getElementById('mode-modal').style.display = 'flex';
+}
+
+document.getElementById('mode-emotion').addEventListener('click', () => {
+  if (casesReady) {
+    document.getElementById('mode-modal').style.display = 'none';
+    loadCase(pickRandomCaseId());
+  } else {
+    emotionModePending = true;
+    document.getElementById('mode-status').textContent = caseLoadError ? '正在重新載入案例庫...' : '案例庫載入中，完成後會自動開始...';
+    loadCaseBank();                   // 已在載入中就不會重複；之前失敗過則重新載入
+  }
+});
+
+document.getElementById('mode-flow').addEventListener('click', () => {
+  emotionModePending = false;         // 改選流程學習，就不要在背景啟動情緒演練
+  document.getElementById('mode-status').textContent = '';
+  document.getElementById('mode-main').style.display = 'none';
+  document.getElementById('mode-back-btn').style.display = '';
+  const list = document.getElementById('scenario-list');
+  list.innerHTML = '';
+  Object.values(FLOW_SCENARIOS).forEach(sc => {
+    const b = document.createElement('button');
+    b.className = 'mode-card';
+    b.innerHTML = `<div class="mc-title">${sc.id}　${sc.title}</div><div class="mc-desc">${sc.desc}</div>`;
+    b.addEventListener('click', () => startFlow(sc.id));
+    list.appendChild(b);
+  });
+  document.getElementById('scenario-pick').classList.add('show');
+});
+
+document.getElementById('mode-back-btn').addEventListener('click', showModeMenu);
+document.getElementById('mode-rename-btn').addEventListener('click', () => {
+  emotionModePending = false;
+  document.getElementById('mode-modal').style.display = 'none';
+  document.getElementById('name-modal').style.display = 'flex';
+  setTimeout(() => nameInput.focus(), 50);
+});
+document.getElementById('switch-mode-btn').addEventListener('click', () => {
+  // 對話進行到一半才需要確認；已經送出自評的那一場會在背景存好，可以直接離開
+  const unfinished = turnCount > 0 && document.getElementById('analysis-section').classList.contains('show') === false;
+  if (unfinished && !confirm('這場演練還沒結束，離開後不會留下紀錄。\n\n確定要離開嗎？')) return;
+  showModeMenu();
+});
+
+// =====================================================================
+// 名人榜
+// =====================================================================
+document.getElementById('mode-leader-btn').addEventListener('click', openLeaderboard);
+document.getElementById('leader-close').addEventListener('click', () => {
+  document.getElementById('leader-modal').style.display = 'none';
+});
+
+function openLeaderboard() {
+  emotionModePending = false;         // 正在看名人榜時，不要突然開始演練
+  document.getElementById('mode-status').textContent = '';
+  const grid = document.getElementById('leader-grid');
+  grid.innerHTML = '<div class="leader-empty" style="grid-column:1/-1">載入中...</div>';
+  document.getElementById('leader-modal').style.display = 'flex';
+  callBackend('getLeaderboard')
+    .then(data => {
+      if (data && data.error) throw new Error(data.error);
+      renderLeaderboard(grid, data);
+    })
+    .catch(e => { grid.innerHTML = '<div class="leader-empty" style="grid-column:1/-1">名人榜載入失敗：' + e.message + '</div>'; });
+}
+
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
+function renderLeaderboard(grid, data) {
+  const boards = [
+    { key: 'practice', title: '練習次數榜', sub: '兩種模式合計完成場數', fmt: r => r.value + '<small>場</small>' },
+    { key: 'emotion',  title: '情緒演練高分榜', sub: '個人最高四維平均分', fmt: r => r.value + '<small>分</small>' },
+    { key: 'flow',     title: '流程學習榜', sub: '最佳一次答對率（同分比場數）', fmt: r => r.value + '<small>% · ' + r.count + '場</small>' }
+  ];
+  grid.innerHTML = boards.map(b => {
+    const rows = (data && data[b.key]) || [];
+    const body = rows.length
+      ? rows.map((r, i) => `<div class="leader-row"><div class="leader-rank ${i < 3 ? 'r' + (i + 1) : ''}">${i + 1}</div><div class="leader-name ${r.name === pharmacistName ? 'me' : ''}">${escHtml(r.name)}</div><div class="leader-val">${b.fmt(r)}</div></div>`).join('')
+      : '<div class="leader-empty">還沒有紀錄，快來搶第一！</div>';
+    return `<div class="leader-col"><h3>${b.title}</h3><div class="lc-sub">${b.sub}</div>${body}</div>`;
+  }).join('');
+}
+
+// =====================================================================
+// 發藥流程學習：情境資料
+// 步驟類型：say（病人說話）、choice（選擇題）、act（在模擬系統上操作）、end（結束）
+// act 的 expect 對應畫面上的 data-act 值
+// =====================================================================
+const FLOW_DRUGS = [
+  { name: 'Amlodipine (Norvasc) 5mg/Tab', dose: '1', unit: '顆', freq: 'QD', route: 'PO', days: '28', total: '28' },
+  { name: 'Metformin (Glucophage) 500mg/Tab', dose: '1', unit: '顆', freq: 'BID', route: 'PO', days: '28', total: '56' }
+];
+
+const FLOW_COMMON_STEPS = function(source) {
+  const qrStep = source === 'app'
+    ? { t: 'act', id: 'scan', expect: 'scan_app', label: '刷讀 QRCode', task: '刷讀病人手機上的電子處方箋 QRCode', hint: '點櫃檯上病人的手機畫面（健康存摺 App）。' }
+    : { t: 'act', id: 'scan', expect: 'scan_qr', label: '刷讀 QRCode', task: '刷讀電子處方箋 QRCode', hint: '點櫃檯上的「紙本電子處方箋 QRCode」單。' };
+  return [
+    { t: 'act', id: 'open', expect: 'menu_Y', label: '開啟電子處方箋輸入檢核', task: '開啟電子處方箋輸入檢核畫面', hint: '主畫面選單：查詢維護(U) → 電子處方箋輸入檢核(Y)。' },
+    qrStep,
+    { t: 'act', id: 'f8', expect: 'f8', label: '按 F8 解析-健保署', task: 'QRCode 已刷入，完成下一個動作', hint: '按 F8 解析-健保署：系統會自動做 QRCode 解析和調劑次數查詢。' },
+    { t: 'choice', id: 'chk8', label: 'F8 後的檢查點',
+      q: '按完 F8，畫面要確認哪些地方，才能往下一步？',
+      opts: [
+        { text: '左上「QRCode解析」「調劑次數查詢」已打勾，並顯示可調劑與已調劑次數', ok: true, why: '正確。F8 會自動完成 QRCode 解析和調劑次數查詢，這兩格打勾並看到次數，才代表解析成功。' },
+        { text: '四個勾選全部打勾', ok: false, why: '「上傳調劑註記」「上傳發藥確認」是按 F9 之後才會打勾，F8 這一步只會勾前兩格。' },
+        { text: '只要下方出現藥品明細就可以', ok: false, why: '藥品明細只是其中一部分，還要確認「QRCode解析」「調劑次數查詢」已打勾，並看到可調劑與已調劑次數。' }
+      ] },
+    { t: 'act', id: 'f9', expect: 'f9', label: '按 F9 帶回', task: '解析成功，完成下一個動作', hint: '按 F9 帶回：系統會自動上傳調劑註記並做發藥確認，再回到主畫面。' },
+    { t: 'choice', id: 'chk9', label: 'F9 後的檢查點', after: 'returnToMain',
+      q: '按完 F9，要怎麼確認健保署的上傳都完成了？',
+      opts: [
+        { text: '四個勾選（QRCode解析、調劑次數查詢、上傳調劑註記、上傳發藥確認）都已打勾', ok: true, why: '正確。四格都打勾，並出現「健保署-[發藥流程確認] 成功!」，才代表上傳完成。' },
+        { text: '只要畫面回到主畫面就代表完成', ok: false, why: '回到主畫面不代表上傳成功，要確認四個勾選都已打勾。' },
+        { text: '只要「上傳調劑註記」打勾就可以', ok: false, why: '「上傳發藥確認」也要打勾，四格都完成才算數。' }
+      ] },
+    { t: 'act', id: 'tab', expect: 'tab_rx', label: '點選處方內容頁籤', task: '回到主畫面，準備刷藥袋', hint: '點主畫面下方的「處方內容」頁籤，會顯示電子處方的藥品明細。' },
+    { t: 'act', id: 'bag', expect: 'scan_bag', label: '刷讀藥袋條碼', task: '刷讀藥袋條碼，完成領藥', hint: '點櫃檯上的藥袋。' }
+  ];
+};
+
+const FLOW_SCENARIOS = {
+  'E-01': {
+    id: 'E-01', title: '首次領藥 · 紙本 QRCode',
+    desc: '病人第一次拿電子連續處方箋來領藥，同時帶著診間列印的兩張單子。',
+    patient: { name: '陳淑惠', sub: '62 歲 · 女 · 家管', ava: 'senior_f_1_calm' },
+    source: 'paper',
+    counter: ['qr', 'paperRx'],
+    steps: function() {
+      return [
+        { t: 'say', text: '藥師你好，醫生說我這次開的是慢性病連續處方箋，今天第一次來領。診間給我兩張單子，我都拿來了。' },
+        { t: 'choice', id: 'pick', label: '選擇要用哪一張單子',
+          q: '病人遞上兩張單子，這次要用哪一張完成發藥？',
+          opts: [
+            { text: '紙本電子處方箋 QRCode', ok: true, why: '正確。現階段開立電子連續處方箋，診間會同步印出兩張；發藥時一定要用電子處方箋 QRCode 執行電子處方箋發藥流程。' },
+            { text: '紙本連續處方箋（加註：此張為電子處方箋）', ok: false, why: '這張是同步列印的紙本，用它刷讀時，發藥系統會提醒「以健保署電子處方箋-慢箋開立」，必須改用 QRCode 走電子處方箋流程。' },
+            { text: '兩張都要刷', ok: false, why: '只需要用電子處方箋 QRCode 執行流程，紙本連續處方箋不用刷。' }
+          ] },
+        ...FLOW_COMMON_STEPS('paper'),
+        { t: 'end', text: '好，謝謝藥師！' }
+      ];
+    }
+  },
+  'E-02': {
+    id: 'E-02', title: '首次領藥 · 健康存摺 App',
+    desc: '病人沒帶紙本，直接打開手機的健康存摺 App 出示電子處方箋。',
+    patient: { name: '林志豪', sub: '45 歲 · 男 · 工程師', ava: 'mid_m_1_calm' },
+    source: 'app',
+    counter: ['app'],
+    steps: function() {
+      return [
+        { t: 'say', text: '我第一次領這種電子的慢箋，單子忘在車上了。醫生說手機也可以，這個 App 畫面可以嗎？' },
+        { t: 'choice', id: 'pick', label: '判斷手機 QRCode 是否可用',
+          q: '病人出示健康存摺 App 上的電子處方箋 QRCode，你怎麼回應？',
+          opts: [
+            { text: '可以，我直接刷您手機上的 QRCode', ok: true, why: '正確。電子處方箋 QRCode 可以用紙本 QRCode 單，也可以用健康存摺 App 出示，兩種來源都能刷讀。' },
+            { text: '不行，一定要回車上拿紙本 QRCode 單', ok: false, why: '健康存摺 App 出示的電子處方箋 QRCode 也可以刷讀，不需要請病人回去拿紙本。' },
+            { text: '請您改拿紙本連續處方箋過來', ok: false, why: '電子處方箋要用 QRCode 走電子處方箋流程，App 上的 QRCode 就可以使用。' }
+          ] },
+        ...FLOW_COMMON_STEPS('app'),
+        { t: 'end', text: '原來手機就可以，方便多了，謝謝！' }
+      ];
+    }
+  }
+};
+
+// 不同情境的病人資料（全部為虛構）
+const FLOW_RECORDS = {
+  'E-01': { opd: '0523', chart: '0019283746', dept: '家醫科', doc: '王大明', idType: '40_健保', no: '30211', idNo: 'A2********', slip: '[慢箋1]1151219-628-30211', qr: '{"C":"03E00C7A91F2B4D65E0128A9300000045","D":"Q2xhdWRlRmFrZVFSU3RyaW5n"}', rxno: '1151219-628-30211-1' },
+  'E-02': { opd: '0611', chart: '0027364519', dept: '新陳代謝科', doc: '李佳穎', idType: '40_健保', no: '30221', idNo: 'B1********', slip: '[慢箋1]1151219-628-30221', qr: '{"C":"03E00C7B22C9A1F04D7731B5600000052","D":"RW1vUnhUZWFjaGluZ01vZGU"}', rxno: '1151219-628-30221-1' }
+};
+
+// =====================================================================
+// 發藥流程學習：引擎
+// =====================================================================
+let flow = null;
+
+// 只對「目前這一場」生效的延遲動作；重新開始或離開後，舊的計時器不會影響新的一場
+function flowLater(fn, ms) {
+  const mine = flow;
+  setTimeout(() => { if (flow === mine) fn(); }, ms);
+}
+
+function startFlow(scId) {
+  const sc = FLOW_SCENARIOS[scId];
+  if (!sc) return;
+  document.getElementById('mode-modal').style.display = 'none';
+  document.getElementById('flow-result').classList.remove('show');
+  stopAllSpeech();
+
+  const steps = sc.steps();
+  flow = {
+    sc: sc,
+    rec: FLOW_RECORDS[scId],
+    steps: steps,
+    idx: -1,
+    start: Date.now(),
+    checkpoints: steps.filter(s => s.t === 'choice' || s.t === 'act').length,
+    done: 0,
+    firstTry: 0,
+    errors: [],          // { step, kind, detail }
+    stepHadError: false,
+    stepUsedHint: false,
+    ui: { menu: false, dlg: false, qr: false, f8: false, f9: false, tab: false, bag: false }
+  };
+
+  // 畫面重置
+  document.getElementById('ft-scenario').textContent = sc.id + ' ' + sc.title;
+  document.getElementById('fp-name').textContent = sc.patient.name;
+  document.getElementById('fp-sub').textContent = sc.patient.sub;
+  const ava = document.getElementById('fp-ava');
+  const avaUrl = (typeof AVATARS === 'object' && AVATARS[sc.patient.ava]) || '';
+  if (avaUrl) { ava.style.backgroundImage = `url('${avaUrl}')`; ava.textContent = ''; }
+  else { ava.style.backgroundImage = ''; ava.textContent = '🧑'; }
+  document.getElementById('flow-log').innerHTML = '';
+  document.getElementById('flow-choices').innerHTML = '';
+  setFlowTask('');
+  renderCounter();
+  resetSysScreen();
+  document.getElementById('flow-app').classList.add('show');
+  updateFlowProgress();
+  nextFlowStep();
+}
+
+function renderCounter() {
+  const box = document.getElementById('counter');
+  box.innerHTML = '<div class="counter-label">發藥櫃檯</div>';
+  const items = {
+    qr:      `<button class="ctr-item" data-act="scan_qr" id="ci-qr"><div class="ci-title">紙本電子處方箋 QRCode</div><div class="ci-qr"></div><div class="ci-sub">點一下＝用掃描器刷讀</div></button>`,
+    paperRx: `<button class="ctr-item" data-act="scan_paperRx" id="ci-paperRx"><div class="ci-title">紙本連續處方箋</div><div class="ci-bar"></div><div class="ci-sub" style="color:#b91c1c">加註：此張為電子處方箋</div></button>`,
+    app:     `<button class="ctr-item phone" data-act="scan_app" id="ci-app"><div class="ci-title">📱 健康存摺 App</div><div class="ci-qr"></div><div class="ci-sub">電子處方箋 QRCode</div></button>`
+  };
+  flow.sc.counter.forEach(k => { box.insertAdjacentHTML('beforeend', items[k]); });
+  // 藥袋在調劑完成後才放上櫃檯，一開始就先放著（可提早點，會被擋下並提示）
+  box.insertAdjacentHTML('beforeend', `<button class="ctr-item bag" data-act="scan_bag" id="ci-bag"><div class="ci-title">藥袋（${FLOW_DRUGS.length} 品項）</div><div class="ci-bar"></div><div class="ci-sub">點一下＝刷讀藥袋條碼</div></button>`);
+}
+
+function resetSysScreen() {
+  const r = flow.rec, p = flow.sc.patient;
+  const set = (id, v) => { document.getElementById(id).textContent = v; };
+  set('m-opd', ''); set('m-name', ''); set('m-dept', ''); set('m-chart', ''); set('m-doc', ''); set('m-id', '');
+  set('m-rxno', ''); set('m-time', ''); set('m-status', '無領藥紀錄!!');
+  set('m-note', '[過敏史] 無');
+  const mm = document.getElementById('m-msg'); mm.textContent = '[0/0] 請刷入藥袋'; mm.classList.remove('ok');
+  document.getElementById('m-tab-rx').classList.remove('active');
+  document.getElementById('m-rows').innerHTML = '<tr>' + '<td></td>'.repeat(9) + '</tr>';
+  document.getElementById('sys-dropdown').classList.remove('show');
+  ['e-chart', 'e-id', 'e-slip', 'e-kind', 'e-count', 'e-qr'].forEach(id => set(id, ''));
+  const em = document.getElementById('e-msg'); em.textContent = ''; em.classList.remove('ok');
+  document.getElementById('e-rows').innerHTML = '';
+  ['ck-qr', 'ck-cnt', 'ck-up', 'ck-done'].forEach(id => document.getElementById(id).classList.remove('on'));
+  document.getElementById('ck-cnt').textContent = '調劑次數查詢';
+  setEcrDialog(false);
+}
+
+function flowLog(cls, html) {
+  const log = document.getElementById('flow-log');
+  const d = document.createElement('div');
+  d.className = 'fl-msg ' + cls;
+  d.innerHTML = html;
+  log.appendChild(d);
+  setTimeout(() => { log.scrollTop = log.scrollHeight; }, 30);
+  return d;
+}
+
+function flowToast(text, bad) {
+  const t = document.getElementById('flow-toast');
+  t.textContent = text;
+  t.classList.toggle('bad', !!bad);
+  t.style.display = 'block';
+  clearTimeout(flowToast._tm);
+  flowToast._tm = setTimeout(() => { t.style.display = 'none'; }, bad ? 3200 : 2200);
+}
+
+function curStep() { return flow && flow.steps[flow.idx]; }
+
+function setFlowTask(text) {
+  const bar = document.getElementById('flow-task-bar');
+  bar.textContent = text ? '任務：' + text : '';
+  bar.style.display = text ? '' : 'none';
+  // 窄螢幕上下排列，輪到操作時自動捲到櫃檯和系統畫面
+  if (text && window.matchMedia('(max-width: 900px)').matches) {
+    const step = curStep();
+    const needsKeys = step && (step.expect === 'f8' || step.expect === 'f9');   // 功能鍵列在視窗最下面
+    flowLater(() => {
+      const target = needsKeys ? document.querySelector('.ecr-foot') : bar;
+      target.scrollIntoView({ block: needsKeys ? 'end' : 'start', behavior: 'smooth' });
+    }, 350);
+  }
+}
+
+function updateFlowProgress() {
+  const pct = flow.checkpoints ? Math.round(flow.done / flow.checkpoints * 100) : 0;
+  document.getElementById('ft-bar').style.width = pct + '%';
+  document.getElementById('ft-count').textContent = flow.done + ' / ' + flow.checkpoints;
+}
+
+function completeCheckpoint() {
+  flow.done++;
+  if (!flow.stepHadError && !flow.stepUsedHint) flow.firstTry++;
+  updateFlowProgress();
+}
+
+function recordFlowError(detail) {
+  const s = curStep();
+  flow.stepHadError = true;
+  flow.errors.push({ step: s ? (s.label || s.id) : '', detail: detail });
+}
+
+function nextFlowStep() {
+  flow.idx++;
+  flow.stepHadError = false;
+  flow.stepUsedHint = false;
+  const s = curStep();
+  const choices = document.getElementById('flow-choices');
+  choices.innerHTML = '';
+  if (!s) return finishFlow();
+
+  if (s.t === 'say') {
+    flowLog('patient', escHtml(s.text));
+    flowLater(nextFlowStep, 700);
+  } else if (s.t === 'choice') {
+    renderChoice(s);
+  } else if (s.t === 'act') {
+    setFlowTask(s.task);
+    const el = flowLog('task', `<b>任務：</b>${escHtml(s.task)}<br><span class="hint-link">看提示</span>`);
+    el.querySelector('.hint-link').addEventListener('click', function() {
+      if (!flow.stepUsedHint) {
+        flow.stepUsedHint = true;
+        flow.errors.push({ step: s.label, detail: '使用提示' });
+      }
+      this.outerHTML = `<span class="hint-text">💡 ${escHtml(s.hint)}</span>`;
+    });
+  } else if (s.t === 'end') {
+    flowLog('patient', escHtml(s.text));
+    flowLater(finishFlow, 900);
+  }
+}
+
+function renderChoice(s) {
+  const box = document.getElementById('flow-choices');
+  box.innerHTML = `<div class="fc-q">${escHtml(s.q)}</div>`;
+  // 選項隨機排列，避免學員背位置
+  const opts = s.opts.map((o, i) => ({ o, i })).sort(() => Math.random() - 0.5);
+  opts.forEach(({ o }) => {
+    const b = document.createElement('button');
+    b.className = 'fc-opt';
+    b.textContent = o.text;
+    b.addEventListener('click', () => {
+      if (o.ok) {
+        flowLog('me', escHtml(o.text));
+        flowLog('coach-ok', '✓ ' + escHtml(o.why));
+        completeCheckpoint();
+        box.innerHTML = '';
+        const c = document.createElement('button');
+        c.className = 'fc-continue';
+        c.textContent = '繼續 →';
+        c.addEventListener('click', () => {
+          if (s.after === 'returnToMain') returnToMain();
+          nextFlowStep();
+        }, { once: true });
+        box.appendChild(c);
+      } else {
+        b.disabled = true;
+        recordFlowError('選了「' + o.text + '」');
+        flowLog('coach-bad', '✗ ' + escHtml(o.why) + ' 請再選一次。');
+      }
+    });
+    box.appendChild(b);
+  });
+}
+
+// 模擬系統上所有可點的東西都走這裡
+function flowAction(act) {
+  if (!flow) return;
+  const s = curStep();
+
+  if (act === 'menu_U') {
+    document.getElementById('sys-dropdown').classList.toggle('show');
+    return;
+  }
+  // 點到任何地方都先收起下拉選單
+  if (act !== 'menu_Y') document.getElementById('sys-dropdown').classList.remove('show');
+
+  if (act === 'unused') {
+    flowToast('此功能本次練習不會用到，請依照流程繼續操作。');
+    return;
+  }
+
+  // 正在回答選擇題時，先把題目答完
+  if (!s || s.t !== 'act') {
+    flowToast('請先回答左側的問題，再操作系統。');
+    return;
+  }
+
+  // 擋下並提示：記一次錯，畫面停在原狀態
+  const block = (msg) => {
+    recordFlowError(msg);
+    flowLog('coach-bad', '✗ ' + escHtml(msg));
+    flowToast(msg, true);
+  };
+
+  switch (act) {
+    case 'menu_Y':
+      document.getElementById('sys-dropdown').classList.remove('show');
+      if (flow.ui.dlg) return;
+      if (s.expect !== 'menu_Y') return;
+      flow.ui.dlg = true;
+      setEcrDialog(true);
+      return passAct();
+
+    case 'scan_paperRx': {
+      // 刷到紙本連續處方箋：系統跳出提醒
+      const mm = document.getElementById('m-msg');
+      mm.classList.remove('ok');
+      mm.textContent = '[電子處方箋] 以健保署電子處方箋-慢箋開立';
+      return block('這張是同步列印的紙本連續處方箋，系統提醒「以健保署電子處方箋-慢箋開立」。要改用電子處方箋 QRCode 執行流程。');
+    }
+
+    case 'scan_qr':
+    case 'scan_app':
+      if (!flow.ui.dlg) return block('要先開啟「電子處方箋輸入檢核」畫面，QRCode 才有地方刷入。');
+      if (flow.ui.qr) { flowToast('QRCode 已經刷入了。'); return; }
+      if (s.expect !== act) return;
+      flow.ui.qr = true;
+      document.getElementById('e-qr').textContent = flow.rec.qr;
+      markUsed(act === 'scan_qr' ? 'ci-qr' : 'ci-app');
+      flowToast('✓ QRCode 刷入欄出現處方字串，讀取完成');
+      return passAct();
+
+    case 'f8':
+      if (!flow.ui.qr) return block('QRCode 還沒刷入，F8 沒有資料可以解析。請先刷讀電子處方箋 QRCode。');
+      if (flow.ui.f8) { flowToast('已經解析過了。'); return; }
+      if (s.expect !== 'f8') return;
+      flow.ui.f8 = true;
+      doF8();
+      return passAct();
+
+    case 'f9':
+      if (!flow.ui.f8) return block('還不能按 F9。要先按 F8 解析-健保署，完成 QRCode 解析與調劑次數查詢，F9 才能上傳調劑註記與發藥確認。');
+      if (flow.ui.f9) return;
+      if (s.expect !== 'f9') return;
+      flow.ui.f9 = true;
+      doF9();
+      return passAct();
+
+    case 'tab_rx':
+      if (!flow.ui.f9) return block('電子處方還沒完成 F9 帶回（上傳調劑註記與發藥確認），處方內容還不會帶到主畫面。');
+      if (flow.ui.tab) return;
+      if (s.expect !== 'tab_rx') return;
+      flow.ui.tab = true;
+      doTab();
+      return passAct();
+
+    case 'scan_bag':
+      if (!flow.ui.tab) return block(flow.ui.f9
+        ? '請先點選主畫面下方的「處方內容」頁籤，再刷讀藥袋條碼。'
+        : '電子處方箋流程還沒完成，現在刷藥袋無法寫入領藥紀錄。請先依序完成 QRCode 刷讀、F8、F9。');
+      if (flow.ui.bag) return;
+      if (s.expect !== 'scan_bag') return;
+      flow.ui.bag = true;
+      doBag();
+      return passAct();
+  }
+}
+
+function passAct() {
+  completeCheckpoint();
+  setFlowTask('');
+  flowLater(nextFlowStep, 500);
+}
+
+function markUsed(id) { const el = document.getElementById(id); if (el) el.classList.add('used'); }
+
+// kind：'ecr' 檢核視窗、'main' 主畫面處方內容、'done' 刷完藥袋後（狀態欄出現「增」）
+function drugRowsHtml(kind) {
+  const no = flow.rec.no;
+  return FLOW_DRUGS.map((d, i) => {
+    const base = `<td>${no}</td><td>${i + 1}</td><td>${d.name}</td><td>${d.dose}</td><td>${d.unit}</td><td>${d.freq}</td><td>${d.route}</td><td>${d.total}</td>`;
+    if (kind === 'ecr') return `<tr>${base}<td>${d.days}</td></tr>`;
+    return `<tr${kind === 'done' ? ' class="new"' : ''}><td>${kind === 'done' ? '增' : ''}</td>${base}</tr>`;
+  }).join('');
+}
+
+// 開關「電子處方箋輸入檢核」視窗（手機上開啟時會先收起主畫面，字才夠大）
+function setEcrDialog(open) {
+  document.getElementById('ecr-dlg').classList.toggle('show', open);
+  document.querySelector('.sys-area').classList.toggle('dlg-open', open);
+  if (open) document.querySelector('.flow-right').scrollTop = 0;
+}
+
+function doF8() {
+  const r = flow.rec;
+  document.getElementById('e-chart').textContent = r.chart;
+  document.getElementById('e-id').textContent = r.idNo;
+  document.getElementById('e-slip').textContent = r.slip;
+  document.getElementById('e-kind').textContent = '1_連處第1次';
+  document.getElementById('ck-qr').classList.add('on');
+  document.getElementById('ck-cnt').textContent = '調劑次數查詢:可調劑次數:3 已調劑次數:0';
+  document.getElementById('ck-cnt').classList.add('on');
+  const em = document.getElementById('e-msg');
+  em.textContent = '解析-健保署QRCode 成功!';
+  em.classList.add('ok');
+  document.getElementById('e-rows').innerHTML = drugRowsHtml('ecr');
+}
+
+function doF9() {
+  document.getElementById('ck-up').classList.add('on');
+  document.getElementById('ck-done').classList.add('on');
+  const em = document.getElementById('e-msg');
+  em.textContent = '健保署-[發藥流程確認] 成功!';
+  em.classList.add('ok');
+}
+
+// 答完「四個勾選」的檢查點，按「繼續」才帶回主畫面，學員才看得到要檢查的東西
+function returnToMain() {
+  const r = flow.rec, p = flow.sc.patient;
+  setEcrDialog(false);
+  const set = (id, v) => { document.getElementById(id).textContent = v; };
+  set('m-opd', r.opd); set('m-name', p.name); set('m-dept', r.dept); set('m-chart', r.chart);
+  set('m-doc', r.doc); set('m-id', r.idType); set('m-rxno', r.rxno);
+  document.getElementById('m-msg').textContent = '[0/' + FLOW_DRUGS.length + '] 請刷入藥袋';
+}
+
+function doTab() {
+  document.getElementById('m-tab-rx').classList.add('active');
+  document.getElementById('m-rows').innerHTML = drugRowsHtml('main');
+}
+
+function doBag() {
+  const now = new Date();
+  document.getElementById('m-rows').innerHTML = drugRowsHtml('done');
+  document.getElementById('m-status').textContent = '有領藥紀錄!!';
+  document.getElementById('m-time').textContent = String(now.getHours()).padStart(2, '0') + String(now.getMinutes()).padStart(2, '0');
+  const mm = document.getElementById('m-msg');
+  mm.textContent = '寫入領藥紀錄 OK!!';
+  mm.classList.add('ok');
+  markUsed('ci-bag');
+}
+
+function finishFlow() {
+  if (!flow || flow.finished) return;
+  flow.finished = true;
+  document.getElementById('flow-choices').innerHTML = '';
+  const secs = Math.round((Date.now() - flow.start) / 1000);
+  const rate = flow.checkpoints ? Math.round(flow.firstTry / flow.checkpoints * 100) : 0;
+  const realErrors = flow.errors.filter(e => e.detail !== '使用提示');
+  const hints = flow.errors.length - realErrors.length;
+
+  document.getElementById('fr-sub').textContent = pharmacistName + ' 藥師 · ' + flow.sc.id + ' ' + flow.sc.title;
+  document.getElementById('fr-score').innerHTML = rate + '<small>%</small>';
+  document.getElementById('fr-total').textContent = flow.checkpoints;
+  document.getElementById('fr-err').textContent = realErrors.length;
+  document.getElementById('fr-time').textContent = Math.floor(secs / 60) + ' 分 ' + (secs % 60) + ' 秒';
+  const box = document.getElementById('fr-errors');
+  if (flow.errors.length) {
+    box.className = 'fr-errors';
+    box.innerHTML = '<h4>需要再熟悉的地方</h4>' + flow.errors.map(e => '・' + escHtml(e.step) + '：' + escHtml(e.detail)).join('<br>') +
+      (hints ? '<div style="color:#64748b;font-size:12px;margin-top:6px">使用提示的步驟不計入「一次就答對」。</div>' : '');
+  } else {
+    box.className = 'fr-errors clean';
+    box.innerHTML = '<h4>全部一次就做對，太厲害了！</h4>電子處方箋發藥流程：刷 QRCode → F8 解析 → F9 帶回 → 刷藥袋。';
+  }
+  document.getElementById('flow-result').classList.add('show');
+
+  const mine = flow;
+  saveRecord('saveFlowSessionToSheet', {
+    pharmacistName: pharmacistName,
+    scenarioId: flow.sc.id,
+    scenarioTitle: flow.sc.title,
+    checkpoints: flow.checkpoints,
+    firstTry: flow.firstTry,
+    rate: rate,
+    errorCount: realErrors.length,
+    hintCount: hints,
+    errorDetail: flow.errors.map(e => e.step + '：' + e.detail).join('\n'),
+    seconds: secs,
+    status: 'complete'
+  }, document.getElementById('fr-save'), () => flow === mine);
+}
+
+// 事件綁定：所有 data-act 元件（含之後動態加入的櫃檯物品）
+document.getElementById('flow-app').addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (el) { e.stopPropagation(); flowAction(el.dataset.act); return; }
+  // 點空白處收起下拉選單
+  document.getElementById('sys-dropdown').classList.remove('show');
+});
+// 真實系統是用鍵盤功能鍵操作，這裡讓實體的 F8、F9 也能用；其他功能鍵只提示，並擋掉瀏覽器原本的動作（例如 F5 重新整理）
+document.addEventListener('keydown', e => {
+  if (!flow || flow.finished || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+  if (!['F1', 'F4', 'F5', 'F7', 'F8', 'F9', 'F10'].includes(e.key)) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  const inDialog = document.getElementById('ecr-dlg').classList.contains('show');
+  flowAction(inDialog && e.key === 'F8' ? 'f8' : inDialog && e.key === 'F9' ? 'f9' : 'unused');
+});
+document.getElementById('ft-restart').addEventListener('click', () => { if (flow) startFlow(flow.sc.id); });
+document.getElementById('ft-exit').addEventListener('click', exitFlowToMenu);
+document.getElementById('fr-again').addEventListener('click', () => startFlow(flow.sc.id));
+document.getElementById('fr-other').addEventListener('click', () => {
+  exitFlowToMenu();
+  document.getElementById('mode-flow').click();
+});
+document.getElementById('fr-menu').addEventListener('click', exitFlowToMenu);
+
+function exitFlowToMenu() {
+  flow = null;                        // 還沒觸發的計時器全部失效
+  document.getElementById('flow-result').classList.remove('show');
+  document.getElementById('flow-app').classList.remove('show');
+  showModeMenu();
+}
+</script>
+
 </body>
 </html>
